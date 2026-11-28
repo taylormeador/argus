@@ -17,10 +17,19 @@ async fn main() -> std::io::Result<()> {
     let args: Vec<String> = env::args().collect();
 
     let port: u16 = args
-        .get(1)
+        .get(2)
         .expect("missing port arg")
         .parse()
         .expect("port must be an integer");
+
+    // The IP peers should use to reach this node. The socket binds to 0.0.0.0,
+    // so it can't tell us this itself.
+    let advertised_ip: IpAddr = args
+        .get(1)
+        .expect("missing advertised IP arg")
+        .parse()
+        .expect("advertised IP must be a valid IP address");
+    let advertised_address = SocketAddr::new(advertised_ip, port);
 
     let t0 = Instant::now(); // TODO will this cause issues since the loop hasnt started?
 
@@ -32,7 +41,7 @@ async fn main() -> std::io::Result<()> {
         };
         peers.push(peer);
     }
-    let node = node::Node::new(t0, 42, peers);
+    let node = node::Node::new(advertised_address, t0, 42, peers);
 
     let addr = format!("0.0.0.0:{port}");
     let socket = UdpSocket::bind(addr).await?;

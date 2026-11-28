@@ -3,13 +3,15 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand::seq::IteratorRandom;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
-use tracing::{debug, info};
+use tracing::{debug, error, info};
 
 const PROTOCOL_PERIOD: Duration = Duration::from_millis(1000);
 const PING_TIMEOUT: Duration = Duration::from_millis(75);
 const PROBING_SUBGROUP_SIZE: usize = 3;
+const PIGGYBACK_LAMBDA: u32 = 4;
 
 type ProtocolSequence = u64;
 
@@ -20,11 +22,11 @@ pub struct PingReq {
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
-struct MembershipUpdate {
+pub struct MembershipUpdate {
     address: SocketAddr,
-    action: bool, // true = added, false = removed
+    is_member: bool, // true = added, false = removed
     #[serde(skip)] // local bookkeeping only. decodes as 0
-    piggyback_count: u64, // count of piggyback messages this update was included in
+    piggyback_count: u32, // count of piggyback messages this update was included in
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
@@ -34,17 +36,22 @@ pub enum Message {
     PingReq(PingReq),
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Envelope {
+    message: Message,
+    piggyback: Vec<MembershipUpdate>,
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Outgoing {
     pub to: Peer,
-    pub message: Message,
-    piggyback: Vec<MembershipUpdate>, // TODO could we use an array?
+    pub envelope: Envelope,
 }
 
 #[derive(Debug, PartialEq)]
 pub struct Incoming {
     pub from: Peer,
-    pub message: Message,
+    pub envelope: Envelope,
 }
 
 // TODO constructor? maybe this is just an alias?
@@ -62,34 +69,28 @@ struct ProtocolPing {
     ack: bool,
 }
 
-// TODO consider breaking fields into ProbeState struct
 pub struct Node {
+    advertised_address: SocketAddr,
     protocol_period: Duration,
     protocol_start: Instant,
     ping_sequence: u64, // incremented each time a ping is sent, direct or on behalf of another peer
     protocol_pings: Vec<ProtocolPing>, // the peers that we pinged this period
     members: Vec<Peer>, // piggyback in equal amounts from each list of members
-    membership_updates: Vec<MembershipUpdate>, // buffer of recent updates to membership list
+    membership_updates: BTreeMap<SocketAddr, MembershipUpdate>, // buffer of recent updates to membership list
     rng: StdRng,
-    // piggyback_count: Vec<u64>
-
-    // TODO Each element is piggybacked at most lamda log n times. If the
-    // size of this buffer is larger than the maximum number of ele-
-    // ments that can be piggybacked on a single ping message (or
-    // ack), elements that have been gossiped fewer times are pre-
-    // ferred.
 }
 
 impl Node {
-    pub fn new(now: Instant, seed: u64, peers: Vec<Peer>) -> Self {
+    pub fn new(advertised_address: SocketAddr, now: Instant, seed: u64, peers: Vec<Peer>) -> Self {
         let rng = StdRng::seed_from_u64(seed);
         Node {
+            advertised_address,
             protocol_period: PROTOCOL_PERIOD,
             protocol_start: now,
             ping_sequence: 0,
             protocol_pings: Vec::new(),
             members: peers,
-            membership_updates: Vec::new(),
+            membership_updates: BTreeMap::new(),
             rng,
         }
     }
@@ -108,15 +109,18 @@ impl Node {
                 if !ping.ack {
                     for i in 0..self.members.len() {
                         if self.members[i].address == ping.peer.address {
+                            // TODO suspicion protocol
                             info!("member suspected: {}", ping.peer.address);
                             self.members.swap_remove(i);
 
-                            // TODO do we need to clear other updates for this node?
-                            self.membership_updates.push(MembershipUpdate {
-                                address: ping.peer.address, // TODO maybe address would be better?
-                                action: false,
-                                piggyback_count: 0,
-                            });
+                            self.membership_updates.insert(
+                                ping.peer.address,
+                                MembershipUpdate {
+                                    address: ping.peer.address,
+                                    is_member: false,
+                                    piggyback_count: 0,
+                                },
+                            );
                             break;
                         }
                     }
@@ -141,8 +145,10 @@ impl Node {
 
                 let payload = Outgoing {
                     to: random_peer,
-                    message: Message::Ping(self.ping_sequence),
-                    piggyback: self.get_piggyback(),
+                    envelope: Envelope {
+                        message: Message::Ping(self.ping_sequence),
+                        piggyback: self.get_piggyback(),
+                    },
                 };
                 return vec![payload];
             }
@@ -174,8 +180,10 @@ impl Node {
                 };
                 let payload = Outgoing {
                     to: peer.clone(),
-                    message: Message::PingReq(ping_req),
-                    piggyback: self.get_piggyback(),
+                    envelope: Envelope {
+                        message: Message::PingReq(ping_req),
+                        piggyback: self.get_piggyback(),
+                    },
                 };
                 pings.push(payload);
             }
@@ -185,25 +193,23 @@ impl Node {
     }
 
     pub fn handle_message(&mut self, incoming: Incoming) -> Option<Outgoing> {
-        match incoming.message {
+        match incoming.envelope.message {
             Message::Ping(seq) => {
-                // add peer as member if not already there
-                if !self.members.contains(&incoming.from) {
-                    self.members.push(incoming.from);
-                    self.membership_updates.push(MembershipUpdate {
-                        address: incoming.from.address,
-                        action: true,
-                        piggyback_count: 0,
-                    })
-                }
+                self.handle_incoming_piggyback(&incoming);
+                self.add_member_if_not_exists(&incoming);
 
                 return Some(Outgoing {
                     to: incoming.from,
-                    message: Message::Ack(seq),
-                    piggyback: self.get_piggyback(),
+                    envelope: Envelope {
+                        message: Message::Ack(seq),
+                        piggyback: self.get_piggyback(),
+                    },
                 });
             }
             Message::Ack(seq) => {
+                self.handle_incoming_piggyback(&incoming);
+                self.add_member_if_not_exists(&incoming); // TODO what if this is a late packet
+
                 // The Ack could be from a node we probed either directly or indirectly.
                 // It could also be from a sequence other than the one it was created in.
                 // We need to find the ProtocolPing info associated with this sequence since we have a unique sequence for every ping we have sent.
@@ -218,8 +224,10 @@ impl Node {
                             if let Some(req_ping_sequence) = ping.req_ping_sequence {
                                 let payload = Outgoing {
                                     to: requestor,
-                                    message: Message::Ack(req_ping_sequence),
-                                    piggyback: self.get_piggyback(),
+                                    envelope: Envelope {
+                                        message: Message::Ack(req_ping_sequence),
+                                        piggyback: self.get_piggyback(),
+                                    },
                                 };
                                 return Some(payload);
                             }
@@ -231,17 +239,9 @@ impl Node {
                 }
                 None
             }
-            // TODO we are never actually sending this
             Message::PingReq(req) => {
-                // add peer as member if not already there
-                if !self.members.contains(&incoming.from) {
-                    self.members.push(incoming.from);
-                    self.membership_updates.push(MembershipUpdate {
-                        address: incoming.from.address,
-                        action: true,
-                        piggyback_count: 0,
-                    })
-                }
+                self.handle_incoming_piggyback(&incoming);
+                self.add_member_if_not_exists(&incoming);
 
                 self.ping_sequence = self.ping_sequence + 1;
                 let ping = ProtocolPing {
@@ -255,8 +255,10 @@ impl Node {
 
                 Some(Outgoing {
                     to: req.target,
-                    message: Message::Ping(self.ping_sequence),
-                    piggyback: self.get_piggyback(),
+                    envelope: Envelope {
+                        message: Message::Ping(self.ping_sequence),
+                        piggyback: self.get_piggyback(),
+                    },
                 })
             }
         }
@@ -274,15 +276,89 @@ impl Node {
 
     // This figures out which updates to piggyback on an outgoing message and updates state accordingly
     fn get_piggyback(&mut self) -> Vec<MembershipUpdate> {
-        // TODO is there a better way to structure this data so that we arent sorting all the time?
-        self.membership_updates
-            .sort_by_key(|update| update.piggyback_count);
-        let num_updates = std::cmp::min(self.membership_updates.len(), 10); // TODO what is the upper bound for piggybacks?
+        // read self's updates into a Vec, sort, and increment the updates that are being piggybacked
+        let mut values: Vec<MembershipUpdate> =
+            self.membership_updates.clone().into_values().collect();
+        values.sort_by_key(|update| update.piggyback_count);
 
-        for update in &mut self.membership_updates[0..num_updates] {
-            update.piggyback_count = update.piggyback_count + 1;
+        // loop through all updates checking if they need pruning, only adding up to `num_updates` to the return value.
+        let num_updates = std::cmp::min(values.len(), 10); // TODO what is the upper bound for piggybacks?
+        let mut piggyback = Vec::new();
+        let piggyback_limit = PIGGYBACK_LAMBDA * ((self.members.len() + 1).ilog2());
+        for update in values {
+            match self.membership_updates.get_mut(&update.address) {
+                Some(membership_update) => {
+                    if membership_update.piggyback_count > piggyback_limit {
+                        self.membership_updates.remove(&update.address);
+                    } else if piggyback.len() < num_updates {
+                        membership_update.piggyback_count = membership_update.piggyback_count + 1;
+                        piggyback.push(update);
+                    }
+                }
+                None => error!("membership update not found"), // This should never happen
+            };
         }
-        self.membership_updates[0..num_updates].to_vec()
+        piggyback
+    }
+
+    // update our local state if the incoming piggyback has updates we havent seen
+    fn handle_incoming_piggyback(&mut self, incoming: &Incoming) {
+        for update in &incoming.envelope.piggyback {
+            let peer = Peer {
+                address: update.address,
+            };
+
+            // Ignore updates about ourself
+            if peer.address == self.advertised_address {
+                continue;
+            }
+
+            // if the update matches our current state, nothing to do
+            if update.is_member && self.members.contains(&peer)
+                || !update.is_member && !self.members.contains(&peer)
+            {
+                continue;
+            }
+
+            // TODO eventually there will be an incarnation number that we can compare
+            // for now we just follow one simple rule: only accept the update if it overrides ours
+            if let Some(existing_update) = self.membership_updates.get(&update.address) {
+                if existing_update.is_member == update.is_member {
+                    continue;
+                }
+            }
+
+            // if we got here then we know this is an update we actually need to process
+            self.membership_updates
+                .insert(update.address, update.clone());
+            if update.is_member {
+                self.members.push(Peer {
+                    address: update.address,
+                })
+            } else {
+                if let Some(idx) = self
+                    .members
+                    .iter()
+                    .position(|&x| x.address == update.address)
+                {
+                    self.members.remove(idx);
+                }
+            }
+        }
+    }
+
+    fn add_member_if_not_exists(&mut self, incoming: &Incoming) {
+        if !self.members.contains(&incoming.from) {
+            self.members.push(incoming.from);
+            self.membership_updates.insert(
+                incoming.from.address,
+                MembershipUpdate {
+                    address: incoming.from.address,
+                    is_member: true,
+                    piggyback_count: 0,
+                },
+            );
+        }
     }
 }
 
@@ -302,7 +378,7 @@ mod tests {
 
     /// Node A, whose only peer is node B.
     fn test_node(now: Instant) -> Node {
-        Node::new(now, 42, vec![NODE_B])
+        Node::new(NODE_A.address, now, 42, vec![NODE_B])
     }
 
     #[test]
@@ -323,8 +399,10 @@ mod tests {
 
         let resp_exp = vec![Outgoing {
             to: NODE_B,
-            message: Message::Ping(1),
-            piggyback: Vec::new(),
+            envelope: Envelope {
+                message: Message::Ping(1),
+                piggyback: Vec::new(),
+            },
         }];
         let resp = node.handle_time(t0 + Duration::from_millis(1001));
 
@@ -338,12 +416,17 @@ mod tests {
 
         let req = Incoming {
             from: NODE_B,
-            message: Message::Ping(7),
+            envelope: Envelope {
+                message: Message::Ping(7),
+                piggyback: Vec::new(),
+            },
         };
         let payload_exp = Outgoing {
             to: NODE_B,
-            message: Message::Ack(7),
-            piggyback: Vec::new(),
+            envelope: Envelope {
+                message: Message::Ack(7),
+                piggyback: Vec::new(),
+            },
         };
         let resp = node.handle_message(req);
 
@@ -376,7 +459,10 @@ mod tests {
         // B acks the ping
         let payload = Incoming {
             from: NODE_B,
-            message: Message::Ack(1),
+            envelope: Envelope {
+                message: Message::Ack(1),
+                piggyback: Vec::new(),
+            },
         };
         let _ = node.handle_message(payload);
 
@@ -396,7 +482,10 @@ mod tests {
 
         let payload = Incoming {
             from: NODE_C,
-            message: Message::Ping(7),
+            envelope: Envelope {
+                message: Message::Ping(7),
+                piggyback: Vec::new(),
+            },
         };
         let _ = node.handle_message(payload);
 
@@ -410,13 +499,19 @@ mod tests {
 
         let payload = Incoming {
             from: NODE_C,
-            message: Message::Ping(7),
+            envelope: Envelope {
+                message: Message::Ping(7),
+                piggyback: Vec::new(),
+            },
         };
         let _ = node.handle_message(payload);
 
         let payload = Incoming {
             from: NODE_C,
-            message: Message::Ping(8),
+            envelope: Envelope {
+                message: Message::Ping(8),
+                piggyback: Vec::new(),
+            },
         };
         let _ = node.handle_message(payload);
 
@@ -428,13 +523,16 @@ mod tests {
         // A knows about B but B should find out about A
         let t0 = Instant::now();
         let mut node_a = test_node(t0);
-        let mut node_b = Node::new(t0, 42, Vec::new());
+        let mut node_b = Node::new(NODE_B.address, t0, 42, Vec::new());
 
         // let A ping B
         let payload = node_a.handle_time(t0 + Duration::from_millis(1001));
         let req = Incoming {
             from: NODE_A,
-            message: payload[0].message,
+            envelope: Envelope {
+                message: payload[0].envelope.message,
+                piggyback: Vec::new(),
+            },
         };
 
         let _ = node_b.handle_message(req);
@@ -455,13 +553,18 @@ mod tests {
         };
         let req = Incoming {
             from: NODE_B,
-            message: Message::PingReq(ping_req),
+            envelope: Envelope {
+                message: Message::PingReq(ping_req),
+                piggyback: Vec::new(),
+            },
         };
 
         let resp_exp = Some(Outgoing {
             to: NODE_C,
-            message: Message::Ping(1),
-            piggyback: Vec::new(),
+            envelope: Envelope {
+                message: Message::Ping(1),
+                piggyback: Vec::new(),
+            },
         });
 
         let resp = node_a.handle_message(req);
@@ -481,7 +584,10 @@ mod tests {
         };
         let req = Incoming {
             from: NODE_B,
-            message: Message::PingReq(ping_req),
+            envelope: Envelope {
+                message: Message::PingReq(ping_req),
+                piggyback: Vec::new(),
+            },
         };
 
         // node A should remember this indirect ping
@@ -490,15 +596,267 @@ mod tests {
         // C sends Ack to A with it's sequence, A should forward to B with B's sequence
         let req = Incoming {
             from: NODE_C,
-            message: Message::Ack(1),
+            envelope: Envelope {
+                message: Message::Ack(1),
+                piggyback: Vec::new(),
+            },
         };
-        let resp_exp = Some(Outgoing {
-            to: NODE_B,
-            message: Message::Ack(50),
-            piggyback: Vec::new(),
-        });
+
+        let resp_to_exp = NODE_B;
+        let resp_message_exp = Message::Ack(50);
         let resp = node_a.handle_message(req);
 
-        assert_eq!(resp, resp_exp)
+        let (resp_to, resp_message) = match resp {
+            Some(r) => (r.to, r.envelope.message),
+            None => panic!(),
+        };
+        assert_eq!(resp_to, resp_to_exp);
+        assert_eq!(resp_message, resp_message_exp);
+    }
+
+    // ---- dissemination ----
+
+    /// A peer at 10.0.0.n:8080.
+    fn peer(n: u8) -> Peer {
+        Peer {
+            address: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, n)), 8080),
+        }
+    }
+
+    fn update(peer: Peer, is_member: bool) -> MembershipUpdate {
+        MembershipUpdate {
+            address: peer.address,
+            is_member,
+            piggyback_count: 0,
+        }
+    }
+
+    fn incoming(from: Peer, message: Message, piggyback: Vec<MembershipUpdate>) -> Incoming {
+        Incoming {
+            from,
+            envelope: Envelope { message, piggyback },
+        }
+    }
+
+    /// The (address, action) pairs gossiped on a message, ignoring local counts.
+    fn gossip(out: &Outgoing) -> Vec<(SocketAddr, bool)> {
+        out.envelope
+            .piggyback
+            .iter()
+            .map(|u| (u.address, u.is_member))
+            .collect()
+    }
+
+    #[test]
+    fn new_member_is_gossiped() {
+        let t0 = Instant::now();
+        let mut node = test_node(t0);
+
+        let resp = node
+            .handle_message(incoming(NODE_C, Message::Ping(7), Vec::new()))
+            .unwrap();
+
+        assert!(gossip(&resp).contains(&(NODE_C.address, true)));
+    }
+
+    #[test]
+    fn failed_member_is_gossiped() {
+        let t0 = Instant::now();
+        let mut node = Node::new(NODE_A.address, t0, 42, vec![NODE_B, NODE_C]);
+
+        // probe someone, and never ack
+        let first = node.handle_time(t0 + Duration::from_millis(1001));
+        let target = first[0].to;
+
+        // the next period's ping (to the remaining member) announces the failure
+        let second = node.handle_time(t0 + Duration::from_millis(2001));
+
+        assert!(gossip(&second[0]).contains(&(target.address, false)));
+    }
+
+    #[test]
+    fn received_updates_are_regossiped() {
+        let t0 = Instant::now();
+        let mut node = test_node(t0);
+
+        let resp = node
+            .handle_message(incoming(
+                NODE_B,
+                Message::Ping(7),
+                vec![update(NODE_C, true)],
+            ))
+            .unwrap();
+
+        assert!(gossip(&resp).contains(&(NODE_C.address, true)));
+    }
+
+    #[test]
+    fn received_join_adds_member() {
+        let t0 = Instant::now();
+        let mut node = test_node(t0);
+
+        let _ = node.handle_message(incoming(
+            NODE_B,
+            Message::Ping(7),
+            vec![update(NODE_C, true)],
+        ));
+
+        assert!(node.members.contains(&NODE_C));
+    }
+
+    #[test]
+    fn received_failure_removes_member() {
+        let t0 = Instant::now();
+        let mut node = Node::new(NODE_A.address, t0, 42, vec![NODE_B, NODE_C]);
+
+        let _ = node.handle_message(incoming(
+            NODE_B,
+            Message::Ping(7),
+            vec![update(NODE_C, false)],
+        ));
+
+        assert!(!node.members.contains(&NODE_C));
+    }
+
+    #[test]
+    fn updates_on_acks_are_applied() {
+        let t0 = Instant::now();
+        let mut node = test_node(t0);
+
+        // A pings B with seq 1; B's ack carries news of C
+        let _ = node.handle_time(t0 + Duration::from_millis(1001));
+        let _ = node.handle_message(incoming(
+            NODE_B,
+            Message::Ack(1),
+            vec![update(NODE_C, true)],
+        ));
+
+        assert!(node.members.contains(&NODE_C));
+    }
+
+    #[test]
+    fn latest_update_per_member_wins() {
+        let t0 = Instant::now();
+        let mut node = test_node(t0);
+
+        let _ = node.handle_message(incoming(
+            NODE_B,
+            Message::Ping(7),
+            vec![update(NODE_C, true)],
+        ));
+        let resp = node
+            .handle_message(incoming(
+                NODE_B,
+                Message::Ping(8),
+                vec![update(NODE_C, false)],
+            ))
+            .unwrap();
+
+        let about_c: Vec<_> = gossip(&resp)
+            .into_iter()
+            .filter(|(addr, _)| *addr == NODE_C.address)
+            .collect();
+        assert_eq!(about_c, vec![(NODE_C.address, false)]);
+    }
+
+    #[test]
+    fn piggyback_is_capped() {
+        let t0 = Instant::now();
+        let mut node = test_node(t0);
+        for n in 10..25 {
+            node.membership_updates
+                .insert(peer(n).address, update(peer(n), true));
+        }
+
+        let resp = node
+            .handle_message(incoming(NODE_B, Message::Ping(7), Vec::new()))
+            .unwrap();
+
+        assert_eq!(gossip(&resp).len(), 10);
+    }
+
+    #[test]
+    fn least_sent_updates_go_first() {
+        let t0 = Instant::now();
+        let mut node = test_node(t0);
+        for n in 10..25 {
+            node.membership_updates
+                .insert(peer(n).address, update(peer(n), true));
+        }
+
+        // two messages of 10 should cover all 15 updates between them
+        let first = node
+            .handle_message(incoming(NODE_B, Message::Ping(7), Vec::new()))
+            .unwrap();
+        let second = node
+            .handle_message(incoming(NODE_B, Message::Ping(8), Vec::new()))
+            .unwrap();
+
+        let mut sent: Vec<SocketAddr> = gossip(&first)
+            .into_iter()
+            .chain(gossip(&second))
+            .map(|(addr, _)| addr)
+            .collect();
+        sent.sort();
+        sent.dedup();
+        assert_eq!(sent.len(), 15);
+    }
+
+    #[test]
+    fn update_stops_after_enough_sends() {
+        let t0 = Instant::now();
+        let mut node = test_node(t0);
+        node.membership_updates
+            .insert(NODE_C.address, update(NODE_C, true));
+
+        let mut times_sent = 0;
+        let mut last = None;
+        for seq in 0..50 {
+            let resp = node
+                .handle_message(incoming(NODE_B, Message::Ping(seq), Vec::new()))
+                .unwrap();
+            if gossip(&resp).contains(&(NODE_C.address, true)) {
+                times_sent += 1;
+            }
+            last = Some(resp);
+        }
+
+        // sent enough to spread, then retired
+        assert!(times_sent >= PIGGYBACK_LAMBDA);
+        assert!(!gossip(&last.unwrap()).contains(&(NODE_C.address, true)));
+    }
+
+    #[test]
+    fn known_update_received_again_does_not_restart() {
+        let t0 = Instant::now();
+        let mut node = test_node(t0);
+
+        // B keeps re-gossiping the same news about C
+        let mut last = None;
+        for seq in 0..50 {
+            let resp = node
+                .handle_message(incoming(
+                    NODE_B,
+                    Message::Ping(seq),
+                    vec![update(NODE_C, true)],
+                ))
+                .unwrap();
+            last = Some(resp);
+        }
+
+        // old news shouldn't keep resetting its count, so A eventually stops sending it
+        assert!(!gossip(&last.unwrap()).contains(&(NODE_C.address, true)));
+    }
+
+    #[test]
+    fn node_ignores_gossip_about_itself() {
+        let t0 = Instant::now();
+        // A knows its own address and has B as a peer
+        let mut node = Node::new(NODE_A.address, t0, 42, vec![NODE_B]);
+
+        // B gossips the news that A joined, back to A
+        let _ = node.handle_message(incoming(NODE_B, Message::Ping(7), vec![update(NODE_A, true)]));
+
+        assert!(!node.members.contains(&NODE_A));
     }
 }

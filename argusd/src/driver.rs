@@ -9,14 +9,14 @@ use tracing::{debug, error, info, instrument, warn};
 // wire protocol
 // first byte is protocol version
 // the rest of the message is serialized by Postcard
-fn encode(message: &crate::node::Message) -> Result<Vec<u8>, Box<dyn Error>> {
-    debug!("encoding: {:?}", message);
+fn encode(envelope: &crate::node::Envelope) -> Result<Vec<u8>, Box<dyn Error>> {
+    debug!("encoding: {:?}", envelope);
     let mut bytes = vec![1u8]; // protocol version 1
-    bytes = to_extend(&message, bytes)?;
+    bytes = to_extend(&envelope, bytes)?;
     Ok(bytes)
 }
 
-fn decode(buf: &[u8]) -> Result<crate::node::Message, Box<dyn Error>> {
+fn decode(buf: &[u8]) -> Result<crate::node::Envelope, Box<dyn Error>> {
     let protocol_version = match buf.first() {
         Some(byte) => *byte,
         None => return Err("empty packet".into()),
@@ -25,9 +25,9 @@ fn decode(buf: &[u8]) -> Result<crate::node::Message, Box<dyn Error>> {
     if protocol_version != 1 {
         return Err("unrecognized protocol version".into());
     }
-    let message: crate::node::Message = from_bytes(&buf[1..])?;
-    debug!("decoded: {:?}", message);
-    Ok(message)
+    let envelope: crate::node::Envelope = from_bytes(&buf[1..])?;
+    debug!("decoded: {:?}", envelope);
+    Ok(envelope)
 }
 
 pub async fn run(
@@ -48,7 +48,7 @@ pub async fn run(
             _ = interval.tick() => {
                 let responses = node.handle_time(Instant::now());
                 for resp in responses {
-                    let bytes = match encode(&resp.message) {
+                    let bytes = match encode(&resp.envelope) {
                         Ok(b) => b,
                         Err(err) => {error!("error encoding message: {}", err); continue},
                     };
@@ -61,20 +61,26 @@ pub async fn run(
             }
             res = socket.recv_from(&mut buf) => {
                 // decode the request into Incoming
-                let (len, addr) = res?;
+                let (len, addr) = match res {
+                    Ok(r) => { r }
+                    Err(err) => {
+                        error!("error receiving on socket: {}", err);
+                        continue;
+                    }
+                };
                 let req = match decode(&buf[..len]) {
                     Ok(m) => m,
                     Err(err) => {error!("error decoding message: {}", err); continue},
                 };
                 let payload = crate::node::Incoming{
                     from: crate::node::Peer{address: addr},
-                    message: req
+                    envelope: req,
                 };
                 info!("received {:?}", payload);
 
                 // deliver request to the Core and relay response
                 if let Some(resp) = node.handle_message(payload) {
-                    let bytes = match encode(&resp.message) {
+                    let bytes = match encode(&resp.envelope) {
                         Ok(b) => b,
                         Err(err) => {error!("error encoding message: {}", err); continue},
                     };
@@ -104,8 +110,8 @@ mod tests {
 
         // A knows B; B knows nobody and should learn A from A's ping.
         let t0 = Instant::now();
-        let node_a = Node::new(t0, 42, vec![Peer { address: addr_b }]);
-        let node_b = Node::new(t0, 42, Vec::new());
+        let node_a = Node::new(addr_a, t0, 42, vec![Peer { address: addr_b }]);
+        let node_b = Node::new(addr_b, t0, 42, Vec::new());
 
         let token = CancellationToken::new();
         let handle_a = tokio::spawn(run(node_a, socket_a, token.clone()));
