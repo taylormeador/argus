@@ -5,7 +5,7 @@ use rand::seq::IteratorRandom;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
-use tracing::{debug, error, info, instrument, warn};
+use tracing::{debug, info};
 
 const PROTOCOL_PERIOD: Duration = Duration::from_millis(1000);
 const PING_TIMEOUT: Duration = Duration::from_millis(75);
@@ -20,6 +20,14 @@ pub struct PingReq {
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+struct MembershipUpdate {
+    address: SocketAddr,
+    action: bool, // true = added, false = removed
+    #[serde(skip)] // local bookkeeping only. decodes as 0
+    piggyback_count: u64, // count of piggyback messages this update was included in
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub enum Message {
     Ping(ProtocolSequence),
     Ack(ProtocolSequence),
@@ -30,6 +38,7 @@ pub enum Message {
 pub struct Outgoing {
     pub to: Peer,
     pub message: Message,
+    piggyback: Vec<MembershipUpdate>, // TODO could we use an array?
 }
 
 #[derive(Debug, PartialEq)]
@@ -38,7 +47,7 @@ pub struct Incoming {
     pub message: Message,
 }
 
-// TODO constructor?
+// TODO constructor? maybe this is just an alias?
 #[derive(Serialize, Deserialize, Copy, Clone, PartialEq, Debug)]
 pub struct Peer {
     pub address: SocketAddr,
@@ -60,9 +69,8 @@ pub struct Node {
     ping_sequence: u64, // incremented each time a ping is sent, direct or on behalf of another peer
     protocol_pings: Vec<ProtocolPing>, // the peers that we pinged this period
     members: Vec<Peer>, // piggyback in equal amounts from each list of members
+    membership_updates: Vec<MembershipUpdate>, // buffer of recent updates to membership list
     rng: StdRng,
-    // members_failed_recently: Vec<Peer>,
-    // recent_membership_updates: Vec<u64>,
     // piggyback_count: Vec<u64>
 
     // TODO Each element is piggybacked at most lamda log n times. If the
@@ -81,6 +89,7 @@ impl Node {
             ping_sequence: 0,
             protocol_pings: Vec::new(),
             members: peers,
+            membership_updates: Vec::new(),
             rng,
         }
     }
@@ -101,6 +110,13 @@ impl Node {
                         if self.members[i].address == ping.peer.address {
                             info!("member suspected: {}", ping.peer.address);
                             self.members.swap_remove(i);
+
+                            // TODO do we need to clear other updates for this node?
+                            self.membership_updates.push(MembershipUpdate {
+                                address: ping.peer.address, // TODO maybe address would be better?
+                                action: false,
+                                piggyback_count: 0,
+                            });
                             break;
                         }
                     }
@@ -126,6 +142,7 @@ impl Node {
                 let payload = Outgoing {
                     to: random_peer,
                     message: Message::Ping(self.ping_sequence),
+                    piggyback: self.get_piggyback(),
                 };
                 return vec![payload];
             }
@@ -138,7 +155,7 @@ impl Node {
             debug!("ping timed out for {:?}", self.protocol_pings[0].peer);
             let k = std::cmp::min(PROBING_SUBGROUP_SIZE, self.members.len());
             // TODO dont target the suspected node
-            let subgroup = self.members.iter().sample(&mut self.rng, k);
+            let subgroup = self.members.iter().copied().sample(&mut self.rng, k);
             let mut pings = Vec::new();
             for peer in subgroup {
                 self.ping_sequence = self.ping_sequence + 1;
@@ -158,6 +175,7 @@ impl Node {
                 let payload = Outgoing {
                     to: peer.clone(),
                     message: Message::PingReq(ping_req),
+                    piggyback: self.get_piggyback(),
                 };
                 pings.push(payload);
             }
@@ -171,12 +189,18 @@ impl Node {
             Message::Ping(seq) => {
                 // add peer as member if not already there
                 if !self.members.contains(&incoming.from) {
-                    self.members.push(incoming.from.clone());
+                    self.members.push(incoming.from);
+                    self.membership_updates.push(MembershipUpdate {
+                        address: incoming.from.address,
+                        action: true,
+                        piggyback_count: 0,
+                    })
                 }
 
                 return Some(Outgoing {
                     to: incoming.from,
                     message: Message::Ack(seq),
+                    piggyback: self.get_piggyback(),
                 });
             }
             Message::Ack(seq) => {
@@ -195,6 +219,7 @@ impl Node {
                                 let payload = Outgoing {
                                     to: requestor,
                                     message: Message::Ack(req_ping_sequence),
+                                    piggyback: self.get_piggyback(),
                                 };
                                 return Some(payload);
                             }
@@ -210,7 +235,12 @@ impl Node {
             Message::PingReq(req) => {
                 // add peer as member if not already there
                 if !self.members.contains(&incoming.from) {
-                    self.members.push(incoming.from.clone());
+                    self.members.push(incoming.from);
+                    self.membership_updates.push(MembershipUpdate {
+                        address: incoming.from.address,
+                        action: true,
+                        piggyback_count: 0,
+                    })
                 }
 
                 self.ping_sequence = self.ping_sequence + 1;
@@ -226,6 +256,7 @@ impl Node {
                 Some(Outgoing {
                     to: req.target,
                     message: Message::Ping(self.ping_sequence),
+                    piggyback: self.get_piggyback(),
                 })
             }
         }
@@ -239,6 +270,19 @@ impl Node {
         }
         let idx = self.rng.random_range(0..self.members.len());
         Some(self.members[idx])
+    }
+
+    // This figures out which updates to piggyback on an outgoing message and updates state accordingly
+    fn get_piggyback(&mut self) -> Vec<MembershipUpdate> {
+        // TODO is there a better way to structure this data so that we arent sorting all the time?
+        self.membership_updates
+            .sort_by_key(|update| update.piggyback_count);
+        let num_updates = std::cmp::min(self.membership_updates.len(), 10); // TODO what is the upper bound for piggybacks?
+
+        for update in &mut self.membership_updates[0..num_updates] {
+            update.piggyback_count = update.piggyback_count + 1;
+        }
+        self.membership_updates[0..num_updates].to_vec()
     }
 }
 
@@ -280,6 +324,7 @@ mod tests {
         let resp_exp = vec![Outgoing {
             to: NODE_B,
             message: Message::Ping(1),
+            piggyback: Vec::new(),
         }];
         let resp = node.handle_time(t0 + Duration::from_millis(1001));
 
@@ -298,6 +343,7 @@ mod tests {
         let payload_exp = Outgoing {
             to: NODE_B,
             message: Message::Ack(7),
+            piggyback: Vec::new(),
         };
         let resp = node.handle_message(req);
 
@@ -415,6 +461,7 @@ mod tests {
         let resp_exp = Some(Outgoing {
             to: NODE_C,
             message: Message::Ping(1),
+            piggyback: Vec::new(),
         });
 
         let resp = node_a.handle_message(req);
@@ -448,6 +495,7 @@ mod tests {
         let resp_exp = Some(Outgoing {
             to: NODE_B,
             message: Message::Ack(50),
+            piggyback: Vec::new(),
         });
         let resp = node_a.handle_message(req);
 
