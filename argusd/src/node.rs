@@ -254,11 +254,6 @@ impl Node {
         let mut outgoing_messages = Vec::new();
         let first_ping = self.protocol_pings.first().copied();
 
-        if elapsed > self.protocol_period {
-            debug!("protocol_period ended");
-            outgoing_messages.extend(self.start_protocol(first_ping, now))
-        }
-
         if let Some(ping) = first_ping {
             if !ping.ack && elapsed > PING_TIMEOUT && !self.is_protocol_indirect_probe_started {
                 debug!("ping timed out for {:?}", ping.peer);
@@ -267,6 +262,12 @@ impl Node {
         }
 
         self.handle_suspects(now);
+
+        // start_protocol() needs to be called last because it can alter first_ping and then the other cases will have stale data
+        if elapsed > self.protocol_period {
+            debug!("protocol_period ended");
+            outgoing_messages.extend(self.start_protocol(first_ping, now))
+        }
 
         outgoing_messages
     }
@@ -825,10 +826,14 @@ mod tests {
         let first = node.handle_time(t0 + Duration::from_millis(1001));
         let target = first[0].to;
 
-        // the next period's ping announces the suspicion
+        // some message sent at the end of the period announces the suspicion
         let second = node.handle_time(t0 + Duration::from_millis(2001));
 
-        assert!(gossip(&second[0]).contains(&(target, MemberState::Suspect)));
+        assert!(
+            second
+                .iter()
+                .any(|out| gossip(out).contains(&(target, MemberState::Suspect)))
+        );
     }
 
     #[test]
