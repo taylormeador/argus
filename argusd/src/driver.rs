@@ -126,7 +126,7 @@ mod tests {
         let node_a = handle_a.await.unwrap().unwrap();
         let node_b = handle_b.await.unwrap().unwrap();
 
-        assert_eq!(node_a.members(), &[Peer { address: addr_b }]);
-        assert_eq!(node_b.members(), &[Peer { address: addr_a }]);
+        assert_eq!(node_a.member_peers(), vec![Peer { address: addr_b }]);
+        assert_eq!(node_b.member_peers(), vec![Peer { address: addr_a }]);
     }
 }

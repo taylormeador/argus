@@ -21,10 +21,19 @@ pub struct PingReq {
     target: Peer,
 }
 
+#[repr(u8)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+enum MemberState {
+    Dead = 0,
+    Alive = 1,
+    Suspect = 2,
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct MembershipUpdate {
-    address: SocketAddr,
-    is_member: bool, // true = added, false = removed
+    peer: Peer,
+    state: MemberState,
+    incarnation: u64,
     #[serde(skip)] // local bookkeeping only. decodes as 0
     piggyback_count: u32, // count of piggyback messages this update was included in
 }
@@ -54,10 +63,16 @@ pub struct Incoming {
     pub envelope: Envelope,
 }
 
-// TODO constructor? maybe this is just an alias?
-#[derive(Serialize, Deserialize, Copy, Clone, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Debug)]
 pub struct Peer {
     pub address: SocketAddr,
+}
+
+#[derive(Serialize, Deserialize, Copy, Clone, PartialEq, Debug)]
+struct Member {
+    peer: Peer,
+    state: MemberState,
+    incarnation: u64,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -73,57 +88,71 @@ pub struct Node {
     advertised_address: SocketAddr,
     protocol_period: Duration,
     protocol_start: Instant,
+    is_protocol_peer_suspected: bool,
     ping_sequence: u64, // incremented each time a ping is sent, direct or on behalf of another peer
-    protocol_pings: Vec<ProtocolPing>, // the peers that we pinged this period
-    members: Vec<Peer>, // piggyback in equal amounts from each list of members
-    membership_updates: BTreeMap<SocketAddr, MembershipUpdate>, // buffer of recent updates to membership list
+    protocol_pings: Vec<ProtocolPing>, // the pings + ping-reqs we sent this period
+    members: BTreeMap<Peer, Member>,
+    membership_updates: BTreeMap<Peer, MembershipUpdate>, // buffer of recent updates to membership list
+    incarnation: u64, // incremented according to suspicion protocol
     rng: StdRng,
 }
 
 impl Node {
     pub fn new(advertised_address: SocketAddr, now: Instant, seed: u64, peers: Vec<Peer>) -> Self {
+        let mut members = BTreeMap::new();
+        for peer in peers {
+            members.insert(
+                peer,
+                Member {
+                    peer: peer,
+                    state: MemberState::Alive,
+                    incarnation: 0,
+                },
+            );
+        }
+
         let rng = StdRng::seed_from_u64(seed);
         Node {
             advertised_address,
             protocol_period: PROTOCOL_PERIOD,
             protocol_start: now,
+            is_protocol_peer_suspected: false,
             ping_sequence: 0,
             protocol_pings: Vec::new(),
-            members: peers,
+            members: members,
             membership_updates: BTreeMap::new(),
+            incarnation: 0,
             rng,
         }
     }
 
-    pub fn members(&self) -> &[Peer] {
-        &self.members
-    }
-
     pub fn handle_time(&mut self, i: Instant) -> Vec<Outgoing> {
         let elapsed = i - self.protocol_start;
+        // TODO handle suspect timeouts
+
         // If the protocol has ended, handle unacked ping and start the new protocol
         if elapsed > self.protocol_period {
             debug!("protocol_period ended");
             // The first ping is always our direct probe
             if let Some(ping) = self.protocol_pings.first() {
                 if !ping.ack {
-                    for i in 0..self.members.len() {
-                        if self.members[i].address == ping.peer.address {
-                            // TODO suspicion protocol
-                            info!("member suspected: {}", ping.peer.address);
-                            self.members.swap_remove(i);
-
-                            self.membership_updates.insert(
-                                ping.peer.address,
-                                MembershipUpdate {
-                                    address: ping.peer.address,
-                                    is_member: false,
-                                    piggyback_count: 0,
-                                },
-                            );
-                            break;
+                    // If we haven't marked it as ack = true, then we start the suspicion subprotocol.
+                    info!("member suspected: {}", ping.peer.address);
+                    match self.members.get(&ping.peer) {
+                        Some(member) => self.membership_updates.insert(
+                            ping.peer,
+                            MembershipUpdate {
+                                peer: ping.peer,
+                                state: MemberState::Suspect,
+                                incarnation: member.incarnation,
+                                piggyback_count: 0,
+                            },
+                        ),
+                        None => {
+                            error!("no member found for protocol suspect");
+                            None
                         }
-                    }
+                    };
                 }
             }
 
@@ -131,6 +160,7 @@ impl Node {
             self.protocol_start = self.protocol_start + self.protocol_period; // TODO what if we are really slow/behind?
             self.ping_sequence = self.ping_sequence + 1;
             self.protocol_pings = Vec::new();
+            self.is_protocol_peer_suspected = false;
 
             // Ping a random peer, if one exists
             if let Some(random_peer) = self.get_random_peer() {
@@ -154,19 +184,31 @@ impl Node {
             }
         }
         // If elapsed is greater than ping timeout, we send PingReq to up to k members if we haven't already.
-        // self.protocol_pings.len() should be either `1` or `1 + min(PROBING_SUBGROUP_SIZE, self.members.len())`
-        // This is because the first item is always populated immediately when a new protocol starts.
-        // Later in the protocol, we would check here that it's `1` and then add k more pings.
-        if elapsed > PING_TIMEOUT && self.protocol_pings.len() == 1 && !self.protocol_pings[0].ack {
+        if elapsed > PING_TIMEOUT
+            && self.protocol_pings.len() > 0
+            && !self.protocol_pings[0].ack
+            && !self.is_protocol_peer_suspected
+        {
             debug!("ping timed out for {:?}", self.protocol_pings[0].peer);
+            self.is_protocol_peer_suspected = true;
+
             let k = std::cmp::min(PROBING_SUBGROUP_SIZE, self.members.len());
-            // TODO dont target the suspected node
-            let subgroup = self.members.iter().copied().sample(&mut self.rng, k);
+            let non_dead_members = self
+                .members
+                .values()
+                .filter(|&m| m.state != MemberState::Dead);
+            let subgroup = non_dead_members.copied().sample(&mut self.rng, k);
             let mut pings = Vec::new();
-            for peer in subgroup {
+            for member in subgroup {
+                let peer = member.peer;
+                // TODO this removes the suspected node from the subgroup but means the subgroup will be one member smaller.
+                //  maybe inconsequential? The subgroup size was chosen arbitrarily in the first place
+                if peer == self.protocol_pings[0].peer {
+                    continue;
+                }
                 self.ping_sequence = self.ping_sequence + 1;
                 let ping = ProtocolPing {
-                    peer: peer.clone(),
+                    peer: peer,
                     ping_sequence: self.ping_sequence,
                     req: None,
                     req_ping_sequence: None,
@@ -179,7 +221,7 @@ impl Node {
                     seq: self.protocol_pings[0].ping_sequence,
                 };
                 let payload = Outgoing {
-                    to: peer.clone(),
+                    to: peer,
                     envelope: Envelope {
                         message: Message::PingReq(ping_req),
                         piggyback: self.get_piggyback(),
@@ -208,7 +250,8 @@ impl Node {
             }
             Message::Ack(seq) => {
                 self.handle_incoming_piggyback(&incoming);
-                self.add_member_if_not_exists(&incoming); // TODO what if this is a late packet
+                // TODO what if this is a late packet, so we still consider the node healthy and therefore a member?
+                self.add_member_if_not_exists(&incoming);
 
                 // The Ack could be from a node we probed either directly or indirectly.
                 // It could also be from a sequence other than the one it was created in.
@@ -266,12 +309,17 @@ impl Node {
 
     // return a random peer, if any exist
     fn get_random_peer(&mut self) -> Option<Peer> {
-        if self.members.len() == 0 {
-            debug!("cannot randomly select peer, none exist");
-            return None;
+        let non_dead_members = self
+            .members
+            .values()
+            .filter(|&m| m.state != MemberState::Dead);
+        match non_dead_members.choose(&mut self.rng) {
+            Some(random_member) => Some(random_member.peer),
+            None => {
+                debug!("cannot randomly select peer, none exist");
+                None
+            }
         }
-        let idx = self.rng.random_range(0..self.members.len());
-        Some(self.members[idx])
     }
 
     // This figures out which updates to piggyback on an outgoing message and updates state accordingly
@@ -286,10 +334,10 @@ impl Node {
         let mut piggyback = Vec::new();
         let piggyback_limit = PIGGYBACK_LAMBDA * ((self.members.len() + 1).ilog2());
         for update in values {
-            match self.membership_updates.get_mut(&update.address) {
+            match self.membership_updates.get_mut(&update.peer) {
                 Some(membership_update) => {
                     if membership_update.piggyback_count > piggyback_limit {
-                        self.membership_updates.remove(&update.address);
+                        self.membership_updates.remove(&update.peer);
                     } else if piggyback.len() < num_updates {
                         membership_update.piggyback_count = membership_update.piggyback_count + 1;
                         piggyback.push(update);
@@ -301,64 +349,124 @@ impl Node {
         piggyback
     }
 
-    // update our local state if the incoming piggyback has updates we havent seen
+    /// Update our local state if the incoming piggyback has updates we haven't seen.
+    ///
+    /// The SWIM paper outlines the rules for which messages (here called "updates") override other messages:
+    /// `alive` overrides `suspect` and `alive` if the incarnation is higher.
+    /// `suspect` overrides `suspect` if incarnation is higher.
+    /// `suspect` overrides `alive` if incarnation is greater than or equal to.
+    /// `dead` overrides everything, regardless of incarnation.
+    ///
+    /// However this does not allow for a node to be resurrected. Once marked `dead` a Member can never change state.
+    /// My understanding is that in production, an `alive` message with a higher incarnation is allowed to override a `dead` message.
+    /// So when a node gets a `dead` udpate about itself, it needs to increment its incarnation to be greater than the update's, and send an alive.
     fn handle_incoming_piggyback(&mut self, incoming: &Incoming) {
         for update in &incoming.envelope.piggyback {
-            let peer = Peer {
-                address: update.address,
-            };
-
-            // Ignore updates about ourself
-            if peer.address == self.advertised_address {
-                continue;
-            }
-
-            // if the update matches our current state, nothing to do
-            if update.is_member && self.members.contains(&peer)
-                || !update.is_member && !self.members.contains(&peer)
-            {
-                continue;
-            }
-
-            // TODO eventually there will be an incarnation number that we can compare
-            // for now we just follow one simple rule: only accept the update if it overrides ours
-            if let Some(existing_update) = self.membership_updates.get(&update.address) {
-                if existing_update.is_member == update.is_member {
+            // If there's a non-stale update saying we are `suspect` or `dead`, send an `alive` about ourself.
+            if update.peer.address == self.advertised_address {
+                if update.incarnation < self.incarnation || update.state == MemberState::Alive {
                     continue;
                 }
+                self.incarnation = update.incarnation + 1;
+                self.membership_updates.insert(
+                    update.peer,
+                    MembershipUpdate {
+                        peer: update.peer,
+                        state: MemberState::Alive,
+                        incarnation: self.incarnation,
+                        piggyback_count: 0,
+                    },
+                );
+                continue;
             }
 
-            // if we got here then we know this is an update we actually need to process
-            self.membership_updates
-                .insert(update.address, update.clone());
-            if update.is_member {
-                self.members.push(Peer {
-                    address: update.address,
-                })
-            } else {
-                if let Some(idx) = self
-                    .members
-                    .iter()
-                    .position(|&x| x.address == update.address)
-                {
-                    self.members.remove(idx);
+            // See if we have this member. If we don't, we only care about `alive` updates.
+            let Some(member) = self.members.get(&update.peer).copied() else {
+                if update.state == MemberState::Alive {
+                    self.process_update(update);
+                }
+                continue;
+            };
+
+            // If the update is older than our state, we can ignore it.
+            if update.incarnation < member.incarnation {
+                continue;
+            }
+
+            // If the update is newer than our state, we process the update.
+            if update.incarnation > member.incarnation {
+                self.process_update(update);
+            }
+
+            // If the incarnations are equal, `dead` overrides `suspect` which overrides `alive`.
+            if update.incarnation == member.incarnation {
+                // We don't want to reset piggyback count if we already have this `dead` update
+                if update.state == MemberState::Dead && member.state != MemberState::Dead {
+                    self.process_update(update);
+                    continue;
+                } else if update.state == MemberState::Alive {
+                    continue;
+                }
+                // Here we know that the update is `suspect` which only overrides `alive`.
+                else if member.state == MemberState::Alive {
+                    self.process_update(update);
                 }
             }
         }
     }
 
+    /// Helper function for `handle_incoming_piggyback` which makes updates to the member list and change buffer.
+    fn process_update(&mut self, update: &MembershipUpdate) {
+        self.membership_updates.insert(
+            update.peer,
+            MembershipUpdate {
+                peer: update.peer,
+                state: update.state,
+                incarnation: update.incarnation,
+                piggyback_count: 0,
+            },
+        );
+        self.members.insert(
+            update.peer,
+            Member {
+                peer: update.peer,
+                state: update.state,
+                incarnation: update.incarnation,
+            },
+        );
+    }
+
     fn add_member_if_not_exists(&mut self, incoming: &Incoming) {
-        if !self.members.contains(&incoming.from) {
-            self.members.push(incoming.from);
-            self.membership_updates.insert(
-                incoming.from.address,
-                MembershipUpdate {
-                    address: incoming.from.address,
-                    is_member: true,
-                    piggyback_count: 0,
-                },
-            );
+        let previous_value = self.members.insert(
+            incoming.from,
+            Member {
+                peer: incoming.from,
+                state: MemberState::Alive,
+                incarnation: 0,
+            },
+        );
+        match previous_value {
+            Some(_) => {}
+            None => {
+                self.membership_updates.insert(
+                    incoming.from,
+                    MembershipUpdate {
+                        peer: incoming.from,
+                        state: MemberState::Alive,
+                        incarnation: 0, // TODO is this right?
+                        piggyback_count: 0,
+                    },
+                );
+            }
         }
+    }
+}
+
+// Test-only accessor so tests outside this module can inspect the member list.
+#[cfg(test)]
+impl Node {
+    pub fn member_peers(&self) -> Vec<Peer> {
+        self.members.keys().copied().collect()
     }
 }
 
@@ -379,6 +487,11 @@ mod tests {
     /// Node A, whose only peer is node B.
     fn test_node(now: Instant) -> Node {
         Node::new(NODE_A.address, now, 42, vec![NODE_B])
+    }
+
+    /// The peers in a node's member list, in key order.
+    fn member_peers(node: &Node) -> Vec<Peer> {
+        node.members.keys().copied().collect()
     }
 
     #[test]
@@ -489,7 +602,7 @@ mod tests {
         };
         let _ = node.handle_message(payload);
 
-        assert_eq!(node.members, vec![NODE_B, NODE_C]);
+        assert_eq!(member_peers(&node), vec![NODE_B, NODE_C]);
     }
 
     #[test]
@@ -515,7 +628,7 @@ mod tests {
         };
         let _ = node.handle_message(payload);
 
-        assert_eq!(node.members, vec![NODE_B, NODE_C]);
+        assert_eq!(member_peers(&node), vec![NODE_B, NODE_C]);
     }
 
     #[test]
@@ -538,7 +651,7 @@ mod tests {
         let _ = node_b.handle_message(req);
 
         // B should have A in the peer list
-        assert_eq!(node_b.members, vec![NODE_A]);
+        assert_eq!(member_peers(&node_b), vec![NODE_A]);
     }
 
     #[test]
@@ -623,10 +736,11 @@ mod tests {
         }
     }
 
-    fn update(peer: Peer, is_member: bool) -> MembershipUpdate {
+    fn update(peer: Peer, state: MemberState) -> MembershipUpdate {
         MembershipUpdate {
-            address: peer.address,
-            is_member,
+            peer,
+            state,
+            incarnation: 0,
             piggyback_count: 0,
         }
     }
@@ -638,12 +752,12 @@ mod tests {
         }
     }
 
-    /// The (address, action) pairs gossiped on a message, ignoring local counts.
-    fn gossip(out: &Outgoing) -> Vec<(SocketAddr, bool)> {
+    /// The (peer, state) pairs gossiped on a message, ignoring local counts.
+    fn gossip(out: &Outgoing) -> Vec<(Peer, MemberState)> {
         out.envelope
             .piggyback
             .iter()
-            .map(|u| (u.address, u.is_member))
+            .map(|u| (u.peer, u.state))
             .collect()
     }
 
@@ -656,7 +770,7 @@ mod tests {
             .handle_message(incoming(NODE_C, Message::Ping(7), Vec::new()))
             .unwrap();
 
-        assert!(gossip(&resp).contains(&(NODE_C.address, true)));
+        assert!(gossip(&resp).contains(&(NODE_C, MemberState::Alive)));
     }
 
     #[test]
@@ -671,7 +785,7 @@ mod tests {
         // the next period's ping (to the remaining member) announces the failure
         let second = node.handle_time(t0 + Duration::from_millis(2001));
 
-        assert!(gossip(&second[0]).contains(&(target.address, false)));
+        assert!(gossip(&second[0]).contains(&(target, MemberState::Dead)));
     }
 
     #[test]
@@ -683,11 +797,11 @@ mod tests {
             .handle_message(incoming(
                 NODE_B,
                 Message::Ping(7),
-                vec![update(NODE_C, true)],
+                vec![update(NODE_C, MemberState::Alive)],
             ))
             .unwrap();
 
-        assert!(gossip(&resp).contains(&(NODE_C.address, true)));
+        assert!(gossip(&resp).contains(&(NODE_C, MemberState::Alive)));
     }
 
     #[test]
@@ -698,10 +812,10 @@ mod tests {
         let _ = node.handle_message(incoming(
             NODE_B,
             Message::Ping(7),
-            vec![update(NODE_C, true)],
+            vec![update(NODE_C, MemberState::Alive)],
         ));
 
-        assert!(node.members.contains(&NODE_C));
+        assert!(node.members.contains_key(&NODE_C));
     }
 
     #[test]
@@ -712,10 +826,10 @@ mod tests {
         let _ = node.handle_message(incoming(
             NODE_B,
             Message::Ping(7),
-            vec![update(NODE_C, false)],
+            vec![update(NODE_C, MemberState::Dead)],
         ));
 
-        assert!(!node.members.contains(&NODE_C));
+        assert!(!node.members.contains_key(&NODE_C));
     }
 
     #[test]
@@ -728,10 +842,10 @@ mod tests {
         let _ = node.handle_message(incoming(
             NODE_B,
             Message::Ack(1),
-            vec![update(NODE_C, true)],
+            vec![update(NODE_C, MemberState::Alive)],
         ));
 
-        assert!(node.members.contains(&NODE_C));
+        assert!(node.members.contains_key(&NODE_C));
     }
 
     #[test]
@@ -742,21 +856,21 @@ mod tests {
         let _ = node.handle_message(incoming(
             NODE_B,
             Message::Ping(7),
-            vec![update(NODE_C, true)],
+            vec![update(NODE_C, MemberState::Alive)],
         ));
         let resp = node
             .handle_message(incoming(
                 NODE_B,
                 Message::Ping(8),
-                vec![update(NODE_C, false)],
+                vec![update(NODE_C, MemberState::Dead)],
             ))
             .unwrap();
 
         let about_c: Vec<_> = gossip(&resp)
             .into_iter()
-            .filter(|(addr, _)| *addr == NODE_C.address)
+            .filter(|(p, _)| *p == NODE_C)
             .collect();
-        assert_eq!(about_c, vec![(NODE_C.address, false)]);
+        assert_eq!(about_c, vec![(NODE_C, MemberState::Dead)]);
     }
 
     #[test]
@@ -765,7 +879,7 @@ mod tests {
         let mut node = test_node(t0);
         for n in 10..25 {
             node.membership_updates
-                .insert(peer(n).address, update(peer(n), true));
+                .insert(peer(n), update(peer(n), MemberState::Alive));
         }
 
         let resp = node
@@ -781,7 +895,7 @@ mod tests {
         let mut node = test_node(t0);
         for n in 10..25 {
             node.membership_updates
-                .insert(peer(n).address, update(peer(n), true));
+                .insert(peer(n), update(peer(n), MemberState::Alive));
         }
 
         // two messages of 10 should cover all 15 updates between them
@@ -792,10 +906,10 @@ mod tests {
             .handle_message(incoming(NODE_B, Message::Ping(8), Vec::new()))
             .unwrap();
 
-        let mut sent: Vec<SocketAddr> = gossip(&first)
+        let mut sent: Vec<Peer> = gossip(&first)
             .into_iter()
             .chain(gossip(&second))
-            .map(|(addr, _)| addr)
+            .map(|(p, _)| p)
             .collect();
         sent.sort();
         sent.dedup();
@@ -807,7 +921,7 @@ mod tests {
         let t0 = Instant::now();
         let mut node = test_node(t0);
         node.membership_updates
-            .insert(NODE_C.address, update(NODE_C, true));
+            .insert(NODE_C, update(NODE_C, MemberState::Alive));
 
         let mut times_sent = 0;
         let mut last = None;
@@ -815,7 +929,7 @@ mod tests {
             let resp = node
                 .handle_message(incoming(NODE_B, Message::Ping(seq), Vec::new()))
                 .unwrap();
-            if gossip(&resp).contains(&(NODE_C.address, true)) {
+            if gossip(&resp).contains(&(NODE_C, MemberState::Alive)) {
                 times_sent += 1;
             }
             last = Some(resp);
@@ -823,7 +937,7 @@ mod tests {
 
         // sent enough to spread, then retired
         assert!(times_sent >= PIGGYBACK_LAMBDA);
-        assert!(!gossip(&last.unwrap()).contains(&(NODE_C.address, true)));
+        assert!(!gossip(&last.unwrap()).contains(&(NODE_C, MemberState::Alive)));
     }
 
     #[test]
@@ -838,14 +952,14 @@ mod tests {
                 .handle_message(incoming(
                     NODE_B,
                     Message::Ping(seq),
-                    vec![update(NODE_C, true)],
+                    vec![update(NODE_C, MemberState::Alive)],
                 ))
                 .unwrap();
             last = Some(resp);
         }
 
         // old news shouldn't keep resetting its count, so A eventually stops sending it
-        assert!(!gossip(&last.unwrap()).contains(&(NODE_C.address, true)));
+        assert!(!gossip(&last.unwrap()).contains(&(NODE_C, MemberState::Alive)));
     }
 
     #[test]
@@ -855,8 +969,12 @@ mod tests {
         let mut node = Node::new(NODE_A.address, t0, 42, vec![NODE_B]);
 
         // B gossips the news that A joined, back to A
-        let _ = node.handle_message(incoming(NODE_B, Message::Ping(7), vec![update(NODE_A, true)]));
+        let _ = node.handle_message(incoming(
+            NODE_B,
+            Message::Ping(7),
+            vec![update(NODE_A, MemberState::Alive)],
+        ));
 
-        assert!(!node.members.contains(&NODE_A));
+        assert!(!node.members.contains_key(&NODE_A));
     }
 }
