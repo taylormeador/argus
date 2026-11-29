@@ -21,23 +21,6 @@ pub struct PingReq {
     target: Peer,
 }
 
-#[repr(u8)]
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-enum MemberState {
-    Dead = 0,
-    Alive = 1,
-    Suspect = 2,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
-pub struct MembershipUpdate {
-    peer: Peer,
-    state: MemberState,
-    incarnation: u64,
-    #[serde(skip)] // local bookkeeping only. decodes as 0
-    piggyback_count: u32, // count of piggyback messages this update was included in
-}
-
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub enum Message {
     Ping(ProtocolSequence),
@@ -48,7 +31,7 @@ pub enum Message {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Envelope {
     message: Message,
-    piggyback: Vec<MembershipUpdate>,
+    piggyback: Vec<Member>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -75,6 +58,20 @@ struct Member {
     incarnation: u64,
 }
 
+#[repr(u8)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+enum MemberState {
+    Dead = 0,
+    Alive = 1,
+    Suspect = 2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UpdateBufferEntry {
+    member: Member,
+    piggyback_count: u32, // count of piggyback messages this update was included in
+}
+
 #[derive(Copy, Clone, Debug)]
 struct ProtocolPing {
     peer: Peer,
@@ -92,7 +89,7 @@ pub struct Node {
     ping_sequence: u64, // incremented each time a ping is sent, direct or on behalf of another peer
     protocol_pings: Vec<ProtocolPing>, // the pings + ping-reqs we sent this period
     members: BTreeMap<Peer, Member>,
-    membership_updates: BTreeMap<Peer, MembershipUpdate>, // buffer of recent updates to membership list
+    membership_updates: BTreeMap<Peer, UpdateBufferEntry>, // buffer of recent updates to membership list
     incarnation: u64, // incremented according to suspicion protocol
     rng: StdRng,
 }
@@ -141,10 +138,12 @@ impl Node {
                     match self.members.get(&ping.peer) {
                         Some(member) => self.membership_updates.insert(
                             ping.peer,
-                            MembershipUpdate {
-                                peer: ping.peer,
-                                state: MemberState::Suspect,
-                                incarnation: member.incarnation,
+                            UpdateBufferEntry {
+                                member: Member {
+                                    peer: ping.peer,
+                                    state: MemberState::Suspect,
+                                    incarnation: member.incarnation,
+                                },
                                 piggyback_count: 0,
                             },
                         ),
@@ -323,24 +322,24 @@ impl Node {
     }
 
     // This figures out which updates to piggyback on an outgoing message and updates state accordingly
-    fn get_piggyback(&mut self) -> Vec<MembershipUpdate> {
+    fn get_piggyback(&mut self) -> Vec<Member> {
         // read self's updates into a Vec, sort, and increment the updates that are being piggybacked
-        let mut values: Vec<MembershipUpdate> =
+        let mut update_buffer: Vec<UpdateBufferEntry> =
             self.membership_updates.clone().into_values().collect();
-        values.sort_by_key(|update| update.piggyback_count);
+        update_buffer.sort_by_key(|update| update.piggyback_count);
 
         // loop through all updates checking if they need pruning, only adding up to `num_updates` to the return value.
-        let num_updates = std::cmp::min(values.len(), 10); // TODO what is the upper bound for piggybacks?
+        let num_updates = std::cmp::min(update_buffer.len(), 10); // TODO what is the upper bound for piggybacks?
         let mut piggyback = Vec::new();
         let piggyback_limit = PIGGYBACK_LAMBDA * ((self.members.len() + 1).ilog2());
-        for update in values {
-            match self.membership_updates.get_mut(&update.peer) {
+        for update in update_buffer {
+            match self.membership_updates.get_mut(&update.member.peer) {
                 Some(membership_update) => {
                     if membership_update.piggyback_count > piggyback_limit {
-                        self.membership_updates.remove(&update.peer);
+                        self.membership_updates.remove(&update.member.peer);
                     } else if piggyback.len() < num_updates {
                         membership_update.piggyback_count = membership_update.piggyback_count + 1;
-                        piggyback.push(update);
+                        piggyback.push(update.member);
                     }
                 }
                 None => error!("membership update not found"), // This should never happen
@@ -370,10 +369,12 @@ impl Node {
                 self.incarnation = update.incarnation + 1;
                 self.membership_updates.insert(
                     update.peer,
-                    MembershipUpdate {
-                        peer: update.peer,
-                        state: MemberState::Alive,
-                        incarnation: self.incarnation,
+                    UpdateBufferEntry {
+                        member: Member {
+                            peer: update.peer,
+                            state: MemberState::Alive,
+                            incarnation: self.incarnation,
+                        },
                         piggyback_count: 0,
                     },
                 );
@@ -383,7 +384,7 @@ impl Node {
             // See if we have this member. If we don't, we only care about `alive` updates.
             let Some(member) = self.members.get(&update.peer).copied() else {
                 if update.state == MemberState::Alive {
-                    self.process_update(update);
+                    self.process_update(update.clone());
                 }
                 continue;
             };
@@ -395,68 +396,48 @@ impl Node {
 
             // If the update is newer than our state, we process the update.
             if update.incarnation > member.incarnation {
-                self.process_update(update);
+                self.process_update(update.clone());
             }
 
             // If the incarnations are equal, `dead` overrides `suspect` which overrides `alive`.
             if update.incarnation == member.incarnation {
                 // We don't want to reset piggyback count if we already have this `dead` update
                 if update.state == MemberState::Dead && member.state != MemberState::Dead {
-                    self.process_update(update);
+                    self.process_update(update.clone());
                     continue;
                 } else if update.state == MemberState::Alive {
                     continue;
                 }
                 // Here we know that the update is `suspect` which only overrides `alive`.
                 else if member.state == MemberState::Alive {
-                    self.process_update(update);
+                    self.process_update(update.clone());
                 }
             }
         }
     }
 
-    /// Helper function for `handle_incoming_piggyback` which makes updates to the member list and change buffer.
-    fn process_update(&mut self, update: &MembershipUpdate) {
+    /// Helper function which makes updates to the member list and change buffer.
+    fn process_update(&mut self, member: Member) {
         self.membership_updates.insert(
-            update.peer,
-            MembershipUpdate {
-                peer: update.peer,
-                state: update.state,
-                incarnation: update.incarnation,
+            member.peer,
+            UpdateBufferEntry {
+                member: member,
                 piggyback_count: 0,
             },
         );
-        self.members.insert(
-            update.peer,
-            Member {
-                peer: update.peer,
-                state: update.state,
-                incarnation: update.incarnation,
-            },
-        );
+        self.members.insert(member.peer, member);
     }
 
     fn add_member_if_not_exists(&mut self, incoming: &Incoming) {
-        let previous_value = self.members.insert(
-            incoming.from,
-            Member {
-                peer: incoming.from,
-                state: MemberState::Alive,
-                incarnation: 0,
-            },
-        );
-        match previous_value {
+        match self.members.get(&incoming.from) {
             Some(_) => {}
             None => {
-                self.membership_updates.insert(
-                    incoming.from,
-                    MembershipUpdate {
-                        peer: incoming.from,
-                        state: MemberState::Alive,
-                        incarnation: 0, // TODO is this right?
-                        piggyback_count: 0,
-                    },
-                );
+                let member = Member {
+                    peer: incoming.from,
+                    state: MemberState::Alive,
+                    incarnation: 0,
+                };
+                self.process_update(member);
             }
         }
     }
@@ -736,16 +717,23 @@ mod tests {
         }
     }
 
-    fn update(peer: Peer, state: MemberState) -> MembershipUpdate {
-        MembershipUpdate {
+    fn update(peer: Peer, state: MemberState) -> Member {
+        Member {
             peer,
             state,
             incarnation: 0,
+        }
+    }
+
+    /// An update as it sits in the buffer, never sent yet.
+    fn buffered(peer: Peer, state: MemberState) -> UpdateBufferEntry {
+        UpdateBufferEntry {
+            member: update(peer, state),
             piggyback_count: 0,
         }
     }
 
-    fn incoming(from: Peer, message: Message, piggyback: Vec<MembershipUpdate>) -> Incoming {
+    fn incoming(from: Peer, message: Message, piggyback: Vec<Member>) -> Incoming {
         Incoming {
             from,
             envelope: Envelope { message, piggyback },
@@ -879,7 +867,7 @@ mod tests {
         let mut node = test_node(t0);
         for n in 10..25 {
             node.membership_updates
-                .insert(peer(n), update(peer(n), MemberState::Alive));
+                .insert(peer(n), buffered(peer(n), MemberState::Alive));
         }
 
         let resp = node
@@ -895,7 +883,7 @@ mod tests {
         let mut node = test_node(t0);
         for n in 10..25 {
             node.membership_updates
-                .insert(peer(n), update(peer(n), MemberState::Alive));
+                .insert(peer(n), buffered(peer(n), MemberState::Alive));
         }
 
         // two messages of 10 should cover all 15 updates between them
@@ -921,7 +909,7 @@ mod tests {
         let t0 = Instant::now();
         let mut node = test_node(t0);
         node.membership_updates
-            .insert(NODE_C, update(NODE_C, MemberState::Alive));
+            .insert(NODE_C, buffered(NODE_C, MemberState::Alive));
 
         let mut times_sent = 0;
         let mut last = None;
