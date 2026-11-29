@@ -137,16 +137,22 @@ impl Node {
         // The first ping is always our direct probe
         if let Some(ping) = protocol_ping {
             if !ping.ack {
-                // If we haven't marked it as ack = true, then we start the suspicion subprotocol.
-                info!("member suspected: {}", ping.peer.address);
                 match self.members.get(&ping.peer) {
                     Some(member) => {
-                        let updated_member = Member {
-                            peer: ping.peer,
-                            state: MemberState::Suspect,
-                            incarnation: member.incarnation,
-                        };
-                        self.update_member(updated_member, now);
+                        // If we haven't marked it as ack = true, and we previously thought it was alive,
+                        // then we start the suspicion subprotocol.
+                        // There's a case where the current target is already marked dead since we could have drawn it in a prior
+                        // protocol and it completed the suspicion subprotocol during this period.
+                        // Checking the existing state also prevents us from restarting the timer every time it is selected as the protocol peer.
+                        info!("member suspected: {}", ping.peer.address);
+                        if member.state == MemberState::Alive {
+                            let updated_member = Member {
+                                peer: ping.peer,
+                                state: MemberState::Suspect,
+                                incarnation: member.incarnation,
+                            };
+                            self.update_member(updated_member, now);
+                        }
                     }
                     None => {
                         error!("no member found for protocol suspect");
@@ -185,8 +191,9 @@ impl Node {
     }
 
     /// Given a target, build a collection of peers to send PingReq messages to.
-    fn get_ping_reqs(&mut self, target: ProtocolPing) -> Vec<Outgoing> {
+    fn get_ping_reqs(&mut self, probe: ProtocolPing) -> Vec<Outgoing> {
         let mut outgoing_messages = Vec::new();
+        self.is_protocol_indirect_probe_started = true;
 
         // The probing subgroup consists of a predetermined minimum amount of non-dead members
         let k = std::cmp::min(PROBING_SUBGROUP_SIZE, self.members.len());
@@ -198,22 +205,13 @@ impl Node {
         let subgroup = non_dead_members.copied().sample(&mut self.rng, k);
         for member in subgroup {
             // Don't send PingReq to target
-            if member.peer == target.peer {
+            if member.peer == probe.peer {
                 continue;
             }
-            self.ping_sequence = self.ping_sequence + 1;
-            let ping = ProtocolPing {
-                peer: target.peer,
-                ping_sequence: self.ping_sequence,
-                req: None,
-                req_ping_sequence: None,
-                ack: false,
-            };
-            self.protocol_pings.push(ping);
 
             let ping_req = PingReq {
-                target: target.peer,
-                seq: self.ping_sequence,
+                target: probe.peer,
+                seq: probe.ping_sequence,
             };
             let payload = Outgoing {
                 to: member.peer,
@@ -248,7 +246,7 @@ impl Node {
 
     /// At each tick, there are a few things we have to check.
     /// If the protocol period has ended, we need to start a new protocol.
-    /// If a ping has timed out, we need to indrectly probe.
+    /// If our ping has timed out, we need to indrectly probe.
     /// If a suspect has timed out, we need to mark it dead.
     /// TODO does order matter?
     pub fn handle_time(&mut self, now: Instant) -> Vec<Outgoing> {
