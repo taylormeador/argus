@@ -127,112 +127,110 @@ impl Node {
         }
     }
 
-    pub fn handle_time(&mut self, now: Instant) -> Vec<Outgoing> {
-        let elapsed = now - self.protocol_start;
+    fn start_protocol(
+        &mut self,
+        protocol_ping: Option<ProtocolPing>,
+        now: Instant,
+    ) -> Vec<Outgoing> {
+        let mut outgoing_messages = Vec::new();
+        // We need to handle the old protocol ping, if it exists.
+        // The first ping is always our direct probe
+        if let Some(ping) = protocol_ping {
+            if !ping.ack {
+                // If we haven't marked it as ack = true, then we start the suspicion subprotocol.
+                info!("member suspected: {}", ping.peer.address);
+                match self.members.get(&ping.peer) {
+                    Some(member) => {
+                        let updated_member = Member {
+                            peer: ping.peer,
+                            state: MemberState::Suspect,
+                            incarnation: member.incarnation,
+                        };
+                        self.update_member(updated_member, now);
+                    }
+                    None => {
+                        error!("no member found for protocol suspect");
+                    }
+                };
+            }
+        }
 
-        // If the protocol has ended, handle unacked ping and start the new protocol
-        if elapsed > self.protocol_period {
-            debug!("protocol_period ended");
-            // The first ping is always our direct probe
-            if let Some(ping) = self.protocol_pings.first().copied() {
-                if !ping.ack {
-                    // If we haven't marked it as ack = true, then we start the suspicion subprotocol.
-                    info!("member suspected: {}", ping.peer.address);
-                    match self.members.get(&ping.peer) {
-                        Some(member) => {
-                            let updated_member = Member {
-                                peer: ping.peer,
-                                state: MemberState::Suspect,
-                                incarnation: member.incarnation,
-                            };
-                            self.update_member(updated_member, now);
-                            self.suspect_instants.insert(ping.peer, now); // TODO could this go in update_member? or would it overwrite with the wrong instant?
-                        }
-                        None => {
-                            error!("no member found for protocol suspect");
-                        }
-                    };
-                }
+        // Start new protocol
+        self.protocol_start = self.protocol_start + self.protocol_period; // TODO what if we are really slow/behind?
+        self.ping_sequence = self.ping_sequence + 1;
+        self.protocol_pings = Vec::new();
+        self.is_protocol_indirect_probe_started = false;
+
+        // Ping a random peer, if one exists
+        if let Some(random_peer) = self.get_random_peer() {
+            let random_ping = ProtocolPing {
+                peer: random_peer,
+                ping_sequence: self.ping_sequence,
+                req: None,
+                req_ping_sequence: None,
+                ack: false,
             };
+            self.protocol_pings.push(random_ping);
 
-            // Start new protocol
-            self.protocol_start = self.protocol_start + self.protocol_period; // TODO what if we are really slow/behind?
+            let payload = Outgoing {
+                to: random_peer,
+                envelope: Envelope {
+                    message: Message::Ping(self.ping_sequence),
+                    piggyback: self.get_piggyback(),
+                },
+            };
+            outgoing_messages.push(payload);
+        }
+        outgoing_messages
+    }
+
+    /// Given a target, build a collection of peers to send PingReq messages to.
+    fn get_ping_reqs(&mut self, target: ProtocolPing) -> Vec<Outgoing> {
+        let mut outgoing_messages = Vec::new();
+
+        // The probing subgroup consists of a predetermined minimum amount of non-dead members
+        let k = std::cmp::min(PROBING_SUBGROUP_SIZE, self.members.len());
+        let non_dead_members = self
+            .members
+            .values()
+            .filter(|&m| m.state != MemberState::Dead);
+
+        let subgroup = non_dead_members.copied().sample(&mut self.rng, k);
+        for member in subgroup {
+            // Don't send PingReq to target
+            if member.peer == target.peer {
+                continue;
+            }
             self.ping_sequence = self.ping_sequence + 1;
-            self.protocol_pings = Vec::new();
-            self.is_protocol_indirect_probe_started = false;
+            let ping = ProtocolPing {
+                peer: target.peer,
+                ping_sequence: self.ping_sequence,
+                req: None,
+                req_ping_sequence: None,
+                ack: false,
+            };
+            self.protocol_pings.push(ping);
 
-            // Ping a random peer, if one exists
-            if let Some(random_peer) = self.get_random_peer() {
-                let random_ping = ProtocolPing {
-                    peer: random_peer,
-                    ping_sequence: self.ping_sequence,
-                    req: None,
-                    req_ping_sequence: None,
-                    ack: false,
-                };
-                self.protocol_pings.push(random_ping);
-
-                let payload = Outgoing {
-                    to: random_peer,
-                    envelope: Envelope {
-                        message: Message::Ping(self.ping_sequence),
-                        piggyback: self.get_piggyback(),
-                    },
-                };
-                return vec![payload];
-            }
-        }
-        // If elapsed is greater than ping timeout, we send PingReq to up to k members if we haven't already.
-        // TODO refactor the "first ping is target" to be more explicit
-        if elapsed > PING_TIMEOUT
-            && self.protocol_pings.len() > 0
-            && !self.protocol_pings[0].ack
-            && !self.is_protocol_indirect_probe_started
-        {
-            debug!("ping timed out for {:?}", self.protocol_pings[0].peer);
-            let k = std::cmp::min(PROBING_SUBGROUP_SIZE, self.members.len());
-            let non_dead_members = self
-                .members
-                .values()
-                .filter(|&m| m.state != MemberState::Dead);
-            let subgroup = non_dead_members.copied().sample(&mut self.rng, k);
-            let mut pings = Vec::new();
-            for member in subgroup {
-                let peer = member.peer;
-                if peer == self.protocol_pings[0].peer {
-                    continue;
-                }
-                self.ping_sequence = self.ping_sequence + 1;
-                let ping = ProtocolPing {
-                    peer: peer,
-                    ping_sequence: self.ping_sequence,
-                    req: None,
-                    req_ping_sequence: None,
-                    ack: false,
-                };
-                self.protocol_pings.push(ping);
-
-                let ping_req = PingReq {
-                    target: self.protocol_pings[0].peer,
-                    seq: self.protocol_pings[0].ping_sequence,
-                };
-                let payload = Outgoing {
-                    to: peer,
-                    envelope: Envelope {
-                        message: Message::PingReq(ping_req),
-                        piggyback: self.get_piggyback(),
-                    },
-                };
-                pings.push(payload);
-            }
-            return pings;
+            let ping_req = PingReq {
+                target: target.peer,
+                seq: self.ping_sequence,
+            };
+            let payload = Outgoing {
+                to: member.peer,
+                envelope: Envelope {
+                    message: Message::PingReq(ping_req),
+                    piggyback: self.get_piggyback(),
+                },
+            };
+            outgoing_messages.push(payload);
         }
 
-        // Handle `suspect` timeouts.
+        outgoing_messages
+    }
+
+    fn handle_suspects(&mut self, now: Instant) {
         let timeout_duration =
             SUSPECT_TIMEOUT_LAMBDA * ((self.members.len() + 1).ilog2()) * self.protocol_period;
-
-        // TODO can we avoid cloning
         for (suspect, time_suspected) in self.suspect_instants.clone().iter() {
             if (now - *time_suspected) > timeout_duration {
                 // This Member has been suspected for longer than the timeout, mark it `dead`
@@ -246,9 +244,33 @@ impl Node {
                 }
             }
         }
+    }
 
-        // The base case is that we have no message to send
-        return Vec::new();
+    /// At each tick, there are a few things we have to check.
+    /// If the protocol period has ended, we need to start a new protocol.
+    /// If a ping has timed out, we need to indrectly probe.
+    /// If a suspect has timed out, we need to mark it dead.
+    /// TODO does order matter?
+    pub fn handle_time(&mut self, now: Instant) -> Vec<Outgoing> {
+        let elapsed = now - self.protocol_start;
+        let mut outgoing_messages = Vec::new();
+        let first_ping = self.protocol_pings.first().copied();
+
+        if elapsed > self.protocol_period {
+            debug!("protocol_period ended");
+            outgoing_messages.extend(self.start_protocol(first_ping, now))
+        }
+
+        if let Some(ping) = first_ping {
+            if !ping.ack && elapsed > PING_TIMEOUT && !self.is_protocol_indirect_probe_started {
+                debug!("ping timed out for {:?}", ping.peer);
+                outgoing_messages.extend(self.get_ping_reqs(ping))
+            }
+        }
+
+        self.handle_suspects(now);
+
+        outgoing_messages
     }
 
     pub fn handle_message(&mut self, incoming: Incoming, now: Instant) -> Option<Outgoing> {
