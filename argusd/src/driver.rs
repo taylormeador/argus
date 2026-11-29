@@ -79,7 +79,7 @@ pub async fn run(
                 info!("received {:?}", payload);
 
                 // deliver request to the Core and relay response
-                if let Some(resp) = node.handle_message(payload) {
+                if let Some(resp) = node.handle_message(payload, Instant::now()) {
                     let bytes = match encode(&resp.envelope) {
                         Ok(b) => b,
                         Err(err) => {error!("error encoding message: {}", err); continue},
