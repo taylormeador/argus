@@ -6,3 +6,5 @@ edition = "2024"
 [dependencies]
 argusd = { path = "../argusd" }
 rand = "0.10.4"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

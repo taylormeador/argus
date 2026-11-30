@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::{select, time};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, instrument, warn};
+use tracing::{debug, error, info};
 
 // wire protocol
 // first byte is protocol version
@@ -79,7 +79,7 @@ pub async fn run(
                 info!("received {:?}", payload);
 
                 // deliver request to the Core and relay response
-                if let Some(resp) = node.handle_message(payload, Instant::now()) {
+                if let Some(resp) = node.handle_message(payload, Instant::now()).first() {
                     let bytes = match encode(&resp.envelope) {
                         Ok(b) => b,
                         Err(err) => {error!("error encoding message: {}", err); continue},

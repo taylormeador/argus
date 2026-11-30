@@ -41,7 +41,7 @@ pub struct Outgoing {
     pub envelope: Envelope,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub struct Incoming {
     pub from: Peer,
     pub envelope: Envelope,
@@ -83,7 +83,7 @@ struct ProtocolPing {
 }
 
 pub struct Node {
-    advertised_address: SocketAddr,
+    pub advertised_address: Peer,
     protocol_period: Duration,
     protocol_start: Instant,
     is_protocol_indirect_probe_started: bool,
@@ -98,7 +98,12 @@ pub struct Node {
 }
 
 impl Node {
-    pub fn new(advertised_address: SocketAddr, now: Instant, seed: u64, peers: Vec<Peer>) -> Self {
+    pub fn new(
+        advertised_address: SocketAddr,
+        now: Instant,
+        rng_seed: u64,
+        peers: Vec<Peer>,
+    ) -> Self {
         let mut members = BTreeMap::new();
         for peer in peers {
             members.insert(
@@ -110,10 +115,13 @@ impl Node {
                 },
             );
         }
+        let self_peer = Peer {
+            address: advertised_address,
+        };
 
-        let rng = StdRng::seed_from_u64(seed);
+        let rng = StdRng::seed_from_u64(rng_seed);
         Node {
-            advertised_address,
+            advertised_address: self_peer,
             protocol_period: PROTOCOL_PERIOD,
             protocol_start: now,
             is_protocol_indirect_probe_started: false,
@@ -272,19 +280,19 @@ impl Node {
         outgoing_messages
     }
 
-    pub fn handle_message(&mut self, incoming: Incoming, now: Instant) -> Option<Outgoing> {
+    pub fn handle_message(&mut self, incoming: Incoming, now: Instant) -> Vec<Outgoing> {
         match incoming.envelope.message {
             Message::Ping(seq) => {
                 self.handle_incoming_piggyback(&incoming, now);
                 self.add_member_if_not_exists(&incoming, now);
 
-                return Some(Outgoing {
+                return vec![Outgoing {
                     to: incoming.from,
                     envelope: Envelope {
                         message: Message::Ack(seq),
                         piggyback: self.get_piggyback(),
                     },
-                });
+                }];
             }
             Message::Ack(seq) => {
                 self.handle_incoming_piggyback(&incoming, now);
@@ -311,7 +319,7 @@ impl Node {
                                         piggyback: self.get_piggyback(),
                                     },
                                 };
-                                return Some(payload);
+                                return vec![payload];
                             }
                         } else {
                             // This ping was sent by us, update our internal state
@@ -319,7 +327,7 @@ impl Node {
                         }
                     }
                 }
-                None
+                Vec::new()
             }
             Message::PingReq(req) => {
                 self.handle_incoming_piggyback(&incoming, now);
@@ -335,13 +343,13 @@ impl Node {
                 };
                 self.protocol_pings.push(ping);
 
-                Some(Outgoing {
+                vec![Outgoing {
                     to: req.target,
                     envelope: Envelope {
                         message: Message::Ping(self.ping_sequence),
                         piggyback: self.get_piggyback(),
                     },
-                })
+                }]
             }
         }
     }
@@ -402,7 +410,7 @@ impl Node {
     fn handle_incoming_piggyback(&mut self, incoming: &Incoming, now: Instant) {
         for update in &incoming.envelope.piggyback {
             // If there's a non-stale update saying we are `suspect` or `dead`, send an `alive` about ourself.
-            if update.peer.address == self.advertised_address {
+            if update.peer == self.advertised_address {
                 if update.incarnation < self.incarnation || update.state == MemberState::Alive {
                     continue;
                 }
