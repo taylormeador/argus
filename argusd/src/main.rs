@@ -4,8 +4,7 @@ use std::time::Instant;
 use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
 
-mod driver;
-mod node;
+use argusd::{driver, node};
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {

@@ -1,0 +1,8 @@
+[package]
+name = "argus-sim"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+argusd = { path = "../argusd" }
+rand = "0.10.4"
