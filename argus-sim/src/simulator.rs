@@ -26,6 +26,15 @@ enum SimNodeState {
     Down,
 }
 
+impl SimNodeState {
+    fn to_member_state(&self) -> argusd::node::MemberState {
+        match self {
+            SimNodeState::Up => argusd::node::MemberState::Alive,
+            SimNodeState::Down => argusd::node::MemberState::Dead,
+        }
+    }
+}
+
 impl SimNode {
     fn is_deliverable(&self) -> bool {
         self.state == SimNodeState::Up
@@ -85,6 +94,9 @@ impl Sim {
         // seed the queue with the first tick
         let mut queue = BTreeMap::new();
         queue.insert(now, vec![Event::Tick(now)]);
+
+        // TODO seed the queue with Event pairs simulating chaos. Stop a certain amount of time before end to allow for quiet phase.
+        // could also consider just having quiet phase be tacked on in the loop logic
 
         let rng = StdRng::seed_from_u64(rng_seed);
         Sim {
@@ -181,5 +193,30 @@ impl Sim {
                 };
             }
         }
+        self.check_end_of_run();
+    }
+
+    // Called at the end of a run to check that the final state aligns with expected state
+    fn check_end_of_run(&self) {
+        // Check that node member lists converge
+        // We check this by building a master list with all nodes and their states
+        // Then we compare each nodes member list against a copy of our master list that does not include the target node
+        let mut master_node_states = BTreeMap::new();
+        for (peer, sim_node) in self.nodes.iter() {
+            let member_state = sim_node.state.to_member_state();
+            master_node_states.insert(*peer, member_state);
+        }
+
+        for (peer, sim_node) in self.nodes.iter() {
+            let Some(val) = master_node_states.remove(peer) else {
+                error!("no value found in master_node_states");
+                continue;
+            };
+            if master_node_states != sim_node.node.member_states() {
+                error!("node: {:?} has wrong states", peer);
+            }
+            master_node_states.insert(*peer, val);
+        }
+        info!("member states check complete")
     }
 }

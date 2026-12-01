@@ -55,13 +55,13 @@ pub struct Peer {
 #[derive(Serialize, Deserialize, Copy, Clone, PartialEq, Debug)]
 struct Member {
     peer: Peer,
-    state: MemberState,
+    pub state: MemberState,
     incarnation: u64,
 }
 
 #[repr(u8)]
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-enum MemberState {
+pub enum MemberState {
     Dead = 0,
     Alive = 1,
     Suspect = 2,
@@ -133,6 +133,18 @@ impl Node {
             incarnation: 0,
             rng,
         }
+    }
+
+    pub fn members(&self) -> BTreeMap<Peer, Member> {
+        self.members.clone()
+    }
+
+    pub fn member_states(&self) -> BTreeMap<Peer, MemberState> {
+        let mut member_states = BTreeMap::new();
+        for (peer, member) in self.members.iter() {
+            member_states.insert(*peer, member.state);
+        }
+        member_states
     }
 
     fn start_protocol(
