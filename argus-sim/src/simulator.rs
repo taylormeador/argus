@@ -51,9 +51,8 @@ enum Event {
 // A pair of Incoming/Outgoing structs, packaging the req/resp that the driver normally handles
 #[derive(Debug)]
 struct DeliveryData {
+    to: argusd::node::Peer,
     incoming: argusd::node::Incoming,
-    outgoing: argusd::node::Outgoing,
-    now: Instant, // time when delivery should be made
 }
 
 impl Sim {
@@ -122,16 +121,14 @@ impl Sim {
                 match event {
                     Event::Delivery(data) => {
                         info!("{:?}", data);
-                        let Some(sim_node) = self.nodes.get_mut(&data.outgoing.to) else {
+                        let Some(sim_node) = self.nodes.get_mut(&data.to) else {
                             panic!("no sim_node found for Delivery")
                         };
                         // TODO should the SimNode decide/know this? If it's not deliverable do we just discard the message?
                         // I think there might be some cases where the message just gets delivered later?
                         let mut to_send = Vec::new();
                         if sim_node.is_deliverable() {
-                            let responses = sim_node
-                                .node
-                                .handle_message(data.incoming.clone(), data.now);
+                            let responses = sim_node.node.handle_message(data.incoming, now);
                             for resp in responses {
                                 to_send.push((sim_node.node.advertised_address, resp))
                             }
@@ -168,7 +165,7 @@ impl Sim {
         for (peer, outgoing) in responses {
             let incoming = argusd::node::Incoming {
                 from: peer,
-                envelope: outgoing.envelope.clone(),
+                envelope: outgoing.envelope,
             };
             // TODO want to make this more realistic. maybe theres a small chance of a huge delay but most delays are normal distributed in 5ms range
             let delivery_time = now + Duration::from_millis(self.rng.random_range(1..10));
@@ -177,10 +174,9 @@ impl Sim {
                 continue;
             }
             let delivery_data = DeliveryData {
+                to: outgoing.to,
                 incoming,
-                outgoing,
-                now: delivery_time,
-            }; // TODO do we need to store time on this? the queue is already keyed by time
+            };
             self.queue
                 .entry(delivery_time)
                 .or_default()
