@@ -16,20 +16,26 @@ pub struct Sim {
 
 struct SimNode {
     node: argusd::node::Node,
-    state: SimNodeState, // up = true or down = false
+    state: SimNodeState,
 }
 
 // TODO eventually this should be something like paused, offline, crashed, restarted
 #[derive(PartialEq)]
 enum SimNodeState {
     Up,
-    Down,
+    // TODO this is functionally the same as Down I think?
+    // Paused,      // Cannot process ticks or network
+    Offline,     // Unreachable via network from anywhere
+    Partitioned, // Unreachable via network from nodes outside partition
+    Down,        // Crashed, rebooting, etc.
 }
 
 impl SimNodeState {
     fn to_member_state(&self) -> argusd::node::MemberState {
         match self {
             SimNodeState::Up => argusd::node::MemberState::Alive,
+            SimNodeState::Offline => argusd::node::MemberState::Dead,
+            SimNodeState::Partitioned => argusd::node::MemberState::Dead, // This is not a terminal state, partitions will heal before quiet phase
             SimNodeState::Down => argusd::node::MemberState::Dead,
         }
     }
@@ -37,7 +43,7 @@ impl SimNodeState {
 
 impl SimNode {
     fn is_deliverable(&self) -> bool {
-        self.state == SimNodeState::Up
+        self.state == SimNodeState::Up // TODO or node is in same partition
     }
 }
 
@@ -95,8 +101,7 @@ impl Sim {
         let mut queue = BTreeMap::new();
         queue.insert(now, vec![Event::Tick(now)]);
 
-        // TODO seed the queue with Event pairs simulating chaos. Stop a certain amount of time before end to allow for quiet phase.
-        // could also consider just having quiet phase be tacked on in the loop logic
+        // TODO seed the queue with Event pairs simulating chaos.
 
         let rng = StdRng::seed_from_u64(rng_seed);
         Sim {
