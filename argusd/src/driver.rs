@@ -46,7 +46,7 @@ pub async fn run(
                 return Ok(node)
             }
             _ = interval.tick() => {
-                let responses = node.handle_time(Instant::now());
+                let responses = node.handle_tick(Instant::now());
                 for resp in responses {
                     let bytes = match encode(&resp.envelope) {
                         Ok(b) => b,

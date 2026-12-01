@@ -104,6 +104,7 @@ impl Sim {
                 info!("===== End Simulation =====");
                 break;
             };
+
             for event in events {
                 match event {
                     Event::Delivery(data) => {
@@ -143,7 +144,7 @@ impl Sim {
                     Event::Tick(now) => {
                         // Queue the next tick. TODO add jitter, pauses, etc
                         let next_tick = now + self.driver_tick_length;
-                        if next_tick >= self.sim_end {
+                        if next_tick < self.sim_end {
                             self.queue
                                 .entry(next_tick)
                                 .or_default()
@@ -152,7 +153,7 @@ impl Sim {
 
                         // Send the tick to each node
                         for sim_node in self.nodes.values_mut() {
-                            let responses = sim_node.node.handle_time(now);
+                            let responses = sim_node.node.handle_tick(now);
                             for outgoing in responses {
                                 let incoming = argusd::node::Incoming {
                                     from: sim_node.node.advertised_address,

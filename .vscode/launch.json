@@ -1,0 +1,22 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "type": "lldb",
+            "request": "launch",
+            "name": "Debug argus-sim",
+            "cargo": {
+                "args": ["build", "--bin=argus-sim", "--package=argus-sim"],
+                "filter": {
+                    "name": "argus-sim",
+                    "kind": "bin"
+                }
+            },
+            "args": [],
+            "cwd": "${workspaceFolder}",
+            "env": {
+                "RUST_LOG": "info"
+            }
+        }
+    ]
+}

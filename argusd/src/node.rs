@@ -257,7 +257,7 @@ impl Node {
     /// If our ping has timed out, we need to indrectly probe.
     /// If a suspect has timed out, we need to mark it dead.
     /// TODO does order matter?
-    pub fn handle_time(&mut self, now: Instant) -> Vec<Outgoing> {
+    pub fn handle_tick(&mut self, now: Instant) -> Vec<Outgoing> {
         let elapsed = now - self.protocol_start;
         let mut outgoing_messages = Vec::new();
         let first_ping = self.protocol_pings.first().copied();
@@ -538,7 +538,7 @@ mod tests {
         let mut node = test_node(t0);
 
         let resp_exp = Vec::new();
-        let resp = node.handle_time(t0 + Duration::from_millis(999));
+        let resp = node.handle_tick(t0 + Duration::from_millis(999));
 
         assert_eq!(resp, resp_exp);
     }
@@ -555,7 +555,7 @@ mod tests {
                 piggyback: Vec::new(),
             },
         }];
-        let resp = node.handle_time(t0 + Duration::from_millis(1001));
+        let resp = node.handle_tick(t0 + Duration::from_millis(1001));
 
         assert_eq!(resp, resp_exp);
     }
@@ -587,7 +587,7 @@ mod tests {
     /// Tick the node every 100ms from `from_ms` to `to_ms` after t0, like the driver does.
     fn tick(node: &mut Node, t0: Instant, from_ms: u64, to_ms: u64) {
         for ms in (from_ms..=to_ms).step_by(100) {
-            let _ = node.handle_time(t0 + Duration::from_millis(ms));
+            let _ = node.handle_tick(t0 + Duration::from_millis(ms));
         }
     }
 
@@ -597,10 +597,10 @@ mod tests {
         let mut node = test_node(t0);
 
         // seed the ping
-        let _ = node.handle_time(t0 + Duration::from_millis(1001));
+        let _ = node.handle_tick(t0 + Duration::from_millis(1001));
 
         // let the period expire without ack
-        let _ = node.handle_time(t0 + Duration::from_millis(2001));
+        let _ = node.handle_tick(t0 + Duration::from_millis(2001));
 
         // B is suspected, not removed
         assert_eq!(node.members[&NODE_B].state, MemberState::Suspect);
@@ -612,7 +612,7 @@ mod tests {
         let mut node = test_node(t0);
 
         // seed the ping
-        let _ = node.handle_time(t0 + Duration::from_millis(1001));
+        let _ = node.handle_tick(t0 + Duration::from_millis(1001));
 
         // B acks the ping
         let payload = Incoming {
@@ -684,7 +684,7 @@ mod tests {
         let mut node_b = Node::new(NODE_B.address, t0, 42, Vec::new());
 
         // let A ping B
-        let payload = node_a.handle_time(t0 + Duration::from_millis(1001));
+        let payload = node_a.handle_tick(t0 + Duration::from_millis(1001));
         let req = Incoming {
             from: NODE_A,
             envelope: Envelope {
@@ -831,11 +831,11 @@ mod tests {
         let mut node = Node::new(NODE_A.address, t0, 42, vec![NODE_B, NODE_C]);
 
         // probe someone, and never ack
-        let first = node.handle_time(t0 + Duration::from_millis(1001));
+        let first = node.handle_tick(t0 + Duration::from_millis(1001));
         let target = first[0].to;
 
         // some message sent at the end of the period announces the suspicion
-        let second = node.handle_time(t0 + Duration::from_millis(2001));
+        let second = node.handle_tick(t0 + Duration::from_millis(2001));
 
         assert!(
             second
@@ -904,7 +904,7 @@ mod tests {
         let mut node = test_node(t0);
 
         // A pings B with seq 1; B's ack carries news of C
-        let _ = node.handle_time(t0 + Duration::from_millis(1001));
+        let _ = node.handle_tick(t0 + Duration::from_millis(1001));
         let _ = node.handle_message(
             incoming(
                 NODE_B,
