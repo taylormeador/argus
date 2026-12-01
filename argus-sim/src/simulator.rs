@@ -62,13 +62,14 @@ impl Sim {
         protocol_period: Duration,
         num_periods: u32,
         driver_tick_length: Duration,
-        num_nodes: u8,
+        num_nodes: u64,
     ) -> Self {
         let now = Instant::now();
         let sim_end = now + (protocol_period * num_periods);
         let mut nodes = BTreeMap::new();
         for i in 0..num_nodes {
-            let advertised_address = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, i)), 8080);
+            let advertised_address =
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, i as u8)), 8080);
 
             // TODO for now all nodes get the 0th node as a seed
             let mut peers = Vec::new();
@@ -79,7 +80,7 @@ impl Sim {
                 }];
             }
 
-            let node = argusd::node::Node::new(advertised_address, now, rng_seed, peers);
+            let node = argusd::node::Node::new(advertised_address, now, rng_seed + i, peers);
             nodes.insert(
                 argusd::node::Peer {
                     address: advertised_address,
