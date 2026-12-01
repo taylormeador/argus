@@ -126,32 +126,16 @@ impl Sim {
                         };
                         // TODO should the SimNode decide/know this? If it's not deliverable do we just discard the message?
                         // I think there might be some cases where the message just gets delivered later?
+                        let mut to_send = Vec::new();
                         if sim_node.is_deliverable() {
                             let responses = sim_node
                                 .node
                                 .handle_message(data.incoming.clone(), data.now);
-                            for outgoing in responses {
-                                let incoming = argusd::node::Incoming {
-                                    from: sim_node.node.advertised_address,
-                                    envelope: outgoing.envelope.clone(),
-                                };
-                                let delivery_time =
-                                // TODO want to make this more realistic. maybe theres a small chance of a huge delay but most delays are normal distributed in 5ms range
-                                    now + Duration::from_millis(self.rng.random_range(1..5));
-                                if delivery_time >= self.sim_end {
-                                    continue;
-                                }
-                                let delivery_data = DeliveryData {
-                                    incoming,
-                                    outgoing,
-                                    now: delivery_time,
-                                }; // TODO do we need to store time on this? the queue is already keyed by time
-                                self.queue
-                                    .entry(delivery_time)
-                                    .or_default()
-                                    .push(Event::Delivery(delivery_data));
+                            for resp in responses {
+                                to_send.push((sim_node.node.advertised_address, resp))
                             }
                         }
+                        self.send(to_send, now);
                     }
                     Event::Tick(now) => {
                         // Queue the next tick. TODO add jitter, pauses, etc
@@ -164,36 +148,43 @@ impl Sim {
                         }
 
                         // Send the tick to each node
+                        let mut to_send = Vec::new();
                         for sim_node in self.nodes.values_mut() {
                             let responses = sim_node.node.handle_tick(now);
-                            for outgoing in responses {
-                                let incoming = argusd::node::Incoming {
-                                    from: sim_node.node.advertised_address,
-                                    envelope: outgoing.envelope.clone(),
-                                };
-                                let delivery_time =
-                                // TODO want to make this more realistic. maybe theres a small chance of a huge delay but most delays are normal distributed in 5ms range
-                                    now + Duration::from_millis(self.rng.random_range(1..10));
-
-                                if delivery_time >= self.sim_end {
-                                    continue;
-                                }
-                                let delivery_data = DeliveryData {
-                                    incoming,
-                                    outgoing,
-                                    now: delivery_time,
-                                }; // TODO do we need to store time on this? the queue is already keyed by time
-                                self.queue
-                                    .entry(delivery_time)
-                                    .or_default()
-                                    .push(Event::Delivery(delivery_data));
+                            for resp in responses {
+                                to_send.push((sim_node.node.advertised_address, resp))
                             }
                         }
+                        self.send(to_send, now);
                     }
                 };
             }
         }
         self.check_end_of_run();
+    }
+
+    fn send(&mut self, responses: Vec<(argusd::node::Peer, argusd::node::Outgoing)>, now: Instant) {
+        for (peer, outgoing) in responses {
+            let incoming = argusd::node::Incoming {
+                from: peer,
+                envelope: outgoing.envelope.clone(),
+            };
+            // TODO want to make this more realistic. maybe theres a small chance of a huge delay but most delays are normal distributed in 5ms range
+            let delivery_time = now + Duration::from_millis(self.rng.random_range(1..10));
+
+            if delivery_time >= self.sim_end {
+                continue;
+            }
+            let delivery_data = DeliveryData {
+                incoming,
+                outgoing,
+                now: delivery_time,
+            }; // TODO do we need to store time on this? the queue is already keyed by time
+            self.queue
+                .entry(delivery_time)
+                .or_default()
+                .push(Event::Delivery(delivery_data));
+        }
     }
 
     // Called at the end of a run to check that the final state aligns with expected state
