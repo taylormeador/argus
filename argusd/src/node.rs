@@ -82,6 +82,7 @@ struct ProtocolPing {
     ack: bool,
 }
 
+#[derive(Debug)]
 pub struct Node {
     pub advertised_address: Peer,
     protocol_period: Duration,

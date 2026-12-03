@@ -1,42 +1,45 @@
+use argusd::node::{Incoming, MemberState, Node, Outgoing, Peer};
 use rand::RngExt;
 use rand::SeedableRng;
+use rand::prelude::IteratorRandom;
 use rand::rngs::StdRng;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 pub struct Sim {
     rng: StdRng,
     queue: BTreeMap<Instant, Vec<Event>>,
-    nodes: BTreeMap<argusd::node::Peer, SimNode>,
+    sim_nodes: BTreeMap<argusd::node::Peer, SimNode>,
     driver_tick_length: Duration,
     sim_end: Instant,
 }
 
+#[derive(Debug)]
 struct SimNode {
-    node: argusd::node::Node,
+    node: Node,
     state: SimNodeState,
 }
 
 // TODO eventually this should be something like paused, offline, crashed, restarted
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq)]
 enum SimNodeState {
     Up,
     // TODO this is functionally the same as Down I think?
     // Paused,      // Cannot process ticks or network
     Offline,     // Unreachable via network from anywhere
     Partitioned, // Unreachable via network from nodes outside partition
-    Down,        // Crashed, rebooting, etc.
+    Down,        // Cannot process ticks or network requests because it's crashed, rebooting, etc.
 }
 
 impl SimNodeState {
-    fn to_member_state(&self) -> argusd::node::MemberState {
+    fn to_member_state(&self) -> MemberState {
         match self {
-            SimNodeState::Up => argusd::node::MemberState::Alive,
-            SimNodeState::Offline => argusd::node::MemberState::Dead,
-            SimNodeState::Partitioned => argusd::node::MemberState::Dead, // This is not a terminal state, partitions will heal before quiet phase
-            SimNodeState::Down => argusd::node::MemberState::Dead,
+            SimNodeState::Up => MemberState::Alive,
+            SimNodeState::Offline => MemberState::Dead,
+            SimNodeState::Partitioned => MemberState::Dead, // This is not a terminal state, partitions will heal before quiet phase
+            SimNodeState::Down => MemberState::Dead,
         }
     }
 }
@@ -52,6 +55,10 @@ impl SimNode {
 enum Event {
     Delivery(DeliveryData),
     Tick(Instant),
+    NodeDown(Peer),
+    NodeUp(Peer),
+    // NetworkDown(Peer),
+    // NetworkUp(Peer),
 }
 
 // A pair of Incoming/Outgoing structs, packaging the req/resp that the driver normally handles
@@ -65,13 +72,16 @@ impl Sim {
     pub fn new(
         rng_seed: u64,
         protocol_period: Duration,
-        num_periods: u32,
+        num_chaos_periods: u32,
+        num_quiet_periods: u32,
         driver_tick_length: Duration,
         num_nodes: u64,
     ) -> Self {
         let now = Instant::now();
-        let sim_end = now + (protocol_period * num_periods);
-        let mut nodes = BTreeMap::new();
+        let mut rng = StdRng::seed_from_u64(rng_seed);
+
+        // Create nodes, up to 256
+        let mut sim_nodes = BTreeMap::new();
         for i in 0..num_nodes {
             let advertised_address =
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, i as u8)), 8080);
@@ -80,14 +90,14 @@ impl Sim {
             let mut peers = Vec::new();
             if i > 0 {
                 let peer_address = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8080);
-                peers = vec![argusd::node::Peer {
+                peers = vec![Peer {
                     address: peer_address,
                 }];
             }
 
-            let node = argusd::node::Node::new(advertised_address, now, rng_seed + i, peers);
-            nodes.insert(
-                argusd::node::Peer {
+            let node = Node::new(advertised_address, now, rng_seed + i, peers);
+            sim_nodes.insert(
+                Peer {
                     address: advertised_address,
                 },
                 SimNode {
@@ -101,13 +111,56 @@ impl Sim {
         let mut queue = BTreeMap::new();
         queue.insert(now, vec![Event::Tick(now)]);
 
-        // TODO seed the queue with Event pairs simulating chaos.
+        // Each sim ends with a "quiet phase" where no faults are introduced.
+        // All faults (except for a node crash) will be "healed" at or before the beginning of the quiet phase.
+        // This lets the dust settle, so to speak, and allows time for mesh state to converge.
+        let quiet_start = now + (protocol_period * num_chaos_periods);
+        let sim_end = quiet_start + (protocol_period * num_quiet_periods);
 
-        let rng = StdRng::seed_from_u64(rng_seed);
+        // Seed in fault/recovery pairs, up to the start of the quiet phase.
+        // We start at t = now() and perform a loop:
+        // Draw a random duration and add it to t. If t is past the start of the quiet phase, do nothing.
+        // Pick a fault type and an eligible node.
+        // Draw another random duration and set the fault start/end times for the node, clamping the end time to the start of the quiet phase.
+        // Mark that node as busy for that duration and then restart the loop.
+        let peers: Vec<Peer> = sim_nodes.keys().copied().collect();
+        let mut peer_fault_end: BTreeMap<Peer, Instant> = BTreeMap::new();
+        let mut t = now;
+        loop {
+            // TODO I think parameterizing this gap would be the right way to drive fault frequency
+            let gap = Duration::from_secs(rng.random_range(2..20));
+            t = t + gap;
+            if t > quiet_start {
+                break;
+            }
+
+            peers
+                .iter()
+                .copied()
+                .filter(|p| peer_fault_end.get(p).is_none_or(|&end| end <= t))
+                .choose(&mut rng);
+            if peers.len() == 0 {
+                continue;
+            }
+            let peer = peers[rng.random_range(0..peers.len())];
+
+            // TODO random fault type
+            // TODO Randomly let some nodes remain down.
+            let start_event = Event::NodeDown(peer);
+            let end_event = Event::NodeUp(peer);
+
+            let fault_duration = Duration::from_millis(rng.random_range(250..25000));
+            let fault_end = quiet_start.min(t + fault_duration);
+            peer_fault_end.insert(peer, fault_end);
+            queue.entry(t).or_default().push(start_event);
+            queue.entry(fault_end).or_default().push(end_event);
+        }
+        info!("{:#?}", queue);
+
         Sim {
             rng,
             queue,
-            nodes,
+            sim_nodes,
             driver_tick_length,
             sim_end,
         }
@@ -126,11 +179,9 @@ impl Sim {
                 match event {
                     Event::Delivery(data) => {
                         info!("{:?}", data);
-                        let Some(sim_node) = self.nodes.get_mut(&data.to) else {
+                        let Some(sim_node) = self.sim_nodes.get_mut(&data.to) else {
                             panic!("no sim_node found for Delivery")
                         };
-                        // TODO should the SimNode decide/know this? If it's not deliverable do we just discard the message?
-                        // I think there might be some cases where the message just gets delivered later?
                         let mut to_send = Vec::new();
                         if sim_node.is_deliverable() {
                             let responses = sim_node.node.handle_message(data.incoming, now);
@@ -152,7 +203,7 @@ impl Sim {
 
                         // Send the tick to each node
                         let mut to_send = Vec::new();
-                        for sim_node in self.nodes.values_mut() {
+                        for sim_node in self.sim_nodes.values_mut() {
                             let responses = sim_node.node.handle_tick(now);
                             for resp in responses {
                                 to_send.push((sim_node.node.advertised_address, resp))
@@ -160,15 +211,29 @@ impl Sim {
                         }
                         self.send(to_send, now);
                     }
+                    Event::NodeDown(peer) => {
+                        let Some(sim_node) = self.sim_nodes.get_mut(&peer) else {
+                            panic!("no sim_node found for {:#?}", event);
+                        };
+                        sim_node.state = SimNodeState::Down;
+                        debug!("node {:#?} down", peer);
+                    }
+                    Event::NodeUp(peer) => {
+                        let Some(sim_node) = self.sim_nodes.get_mut(&peer) else {
+                            panic!("no sim_node found for {:#?}", event);
+                        };
+                        sim_node.state = SimNodeState::Up;
+                        debug!("node {:#?} up", peer);
+                    }
                 };
             }
         }
         self.check_end_of_run();
     }
 
-    fn send(&mut self, responses: Vec<(argusd::node::Peer, argusd::node::Outgoing)>, now: Instant) {
+    fn send(&mut self, responses: Vec<(Peer, Outgoing)>, now: Instant) {
         for (peer, outgoing) in responses {
-            let incoming = argusd::node::Incoming {
+            let incoming = Incoming {
                 from: peer,
                 envelope: outgoing.envelope,
             };
@@ -195,12 +260,12 @@ impl Sim {
         // We check this by building a master list with all nodes and their states
         // Then we compare each nodes member list against a copy of our master list that does not include the target node
         let mut master_node_states = BTreeMap::new();
-        for (peer, sim_node) in self.nodes.iter() {
+        for (peer, sim_node) in self.sim_nodes.iter() {
             let member_state = sim_node.state.to_member_state();
             master_node_states.insert(*peer, member_state);
         }
 
-        for (peer, sim_node) in self.nodes.iter() {
+        for (peer, sim_node) in self.sim_nodes.iter() {
             let Some(val) = master_node_states.remove(peer) else {
                 error!("no value found in master_node_states");
                 continue;
