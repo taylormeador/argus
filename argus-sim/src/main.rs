@@ -16,5 +16,11 @@ fn main() {
         Duration::from_millis(100),
         3,
     );
-    sim.run();
+    let report = sim.run();
+    if report.passed() {
+        println!("seed {}: passed", report.seed);
+    } else {
+        println!("seed {}: FAILED\n{:#?}", report.seed, report.violations);
+        std::process::exit(1);
+    }
 }

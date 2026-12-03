@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
 pub struct Sim {
+    seed: u64,
+    start: Instant, // sim time 0, used to report times as an offset
+    violations: Vec<Violation>,
     rng: StdRng,
     queue: BTreeMap<Instant, Vec<Event>>,
     sim_nodes: BTreeMap<argusd::node::Peer, SimNode>,
@@ -59,6 +62,37 @@ enum Event {
     NodeUp(Peer),
     // NetworkDown(Peer),
     // NetworkUp(Peer),
+}
+
+/// Something that went wrong in a run: when, where, and what.
+#[derive(Debug)]
+pub struct Violation {
+    pub at_ms: u128,        // sim time since start
+    pub node: Option<Peer>, // None for cluster-wide problems
+    pub kind: ViolationKind,
+}
+
+/// One variant per check, each carrying the data needed to understand the failure.
+#[derive(Debug)]
+pub enum ViolationKind {
+    /// A node's view of the membership doesn't match what the sim expects at the end of the run.
+    Divergence {
+        expected: BTreeMap<Peer, MemberState>,
+        actual: BTreeMap<Peer, MemberState>,
+    },
+}
+
+/// The outcome of a run
+#[derive(Debug)]
+pub struct SimReport {
+    pub seed: u64,
+    pub violations: Vec<Violation>,
+}
+
+impl SimReport {
+    pub fn passed(&self) -> bool {
+        self.violations.is_empty()
+    }
 }
 
 // A pair of Incoming/Outgoing structs, packaging the req/resp that the driver normally handles
@@ -158,6 +192,9 @@ impl Sim {
         info!("{:#?}", queue);
 
         Sim {
+            seed: rng_seed,
+            start: now,
+            violations: Vec::new(),
             rng,
             queue,
             sim_nodes,
@@ -166,7 +203,7 @@ impl Sim {
         }
     }
 
-    pub fn run(&mut self) {
+    pub fn run(&mut self) -> SimReport {
         info!("===== Starting Simulation =====");
         loop {
             let Some((now, events)) = self.queue.pop_first() else {
@@ -226,9 +263,30 @@ impl Sim {
                         debug!("node {:#?} up", peer);
                     }
                 };
+
+                // Anything after the first broken rule is noise, so stop the run here.
+                let violations = self.check_always(now);
+                if !violations.is_empty() {
+                    self.violations.extend(violations);
+                    return self.report();
+                }
             }
         }
-        self.check_end_of_run();
+        let end = self.sim_end;
+        let violations = self.check_end_of_run(end);
+        self.violations.extend(violations);
+        self.report()
+    }
+
+    fn report(&mut self) -> SimReport {
+        SimReport {
+            seed: self.seed,
+            violations: std::mem::take(&mut self.violations),
+        }
+    }
+
+    fn sim_ms(&self, t: Instant) -> u128 {
+        (t - self.start).as_millis()
     }
 
     fn send(&mut self, responses: Vec<(Peer, Outgoing)>, now: Instant) {
@@ -254,8 +312,16 @@ impl Sim {
         }
     }
 
-    // Called at the end of a run to check that the final state aligns with expected state
-    fn check_end_of_run(&self) {
+    /// Rules that must hold after every event. Returns any that are broken.
+    fn check_always(&self, _now: Instant) -> Vec<Violation> {
+        // TODO add checks, e.g. incarnation never decreases, no node lists itself as a member
+        Vec::new()
+    }
+
+    /// Rules that must hold at the end of the run, after the quiet phase. Returns any that are broken.
+    fn check_end_of_run(&self, now: Instant) -> Vec<Violation> {
+        let mut violations = Vec::new();
+
         // Check that node member lists converge
         // We check this by building a master list with all nodes and their states
         // Then we compare each nodes member list against a copy of our master list that does not include the target node
@@ -266,15 +332,17 @@ impl Sim {
         }
 
         for (peer, sim_node) in self.sim_nodes.iter() {
-            let Some(val) = master_node_states.remove(peer) else {
-                error!("no value found in master_node_states");
-                continue;
-            };
-            if master_node_states != sim_node.node.member_states() {
-                error!("node: {:?} has wrong states", peer);
+            let mut expected = master_node_states.clone();
+            expected.remove(peer);
+            let actual = sim_node.node.member_states();
+            if expected != actual {
+                violations.push(Violation {
+                    at_ms: self.sim_ms(now),
+                    node: Some(*peer),
+                    kind: ViolationKind::Divergence { expected, actual },
+                });
             }
-            master_node_states.insert(*peer, val);
         }
-        info!("member states check complete")
+        violations
     }
 }
