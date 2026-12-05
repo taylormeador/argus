@@ -275,9 +275,18 @@ impl Sim {
                         let mut to_send = Vec::new();
                         if is_deliverable {
                             let responses = target_sim_node.node.handle_message(data.incoming, now);
+                            log_node_state(&target_sim_node.node);
                             for resp in responses {
                                 to_send.push((target_sim_node.node.advertised_address, resp))
                             }
+                        } else {
+                            debug!(
+                                target: targets::SIM_DELIVER,
+                                from = %data.incoming.from,
+                                to = %data.to,
+                                msg = %data.incoming.envelope,
+                                status = "not delivered",
+                            );
                         }
                         self.queue_send(to_send, now);
                     }
@@ -299,6 +308,7 @@ impl Sim {
                                     .entered();
                             if sim_node.is_tickable() {
                                 let responses = sim_node.node.handle_tick(now);
+                                log_node_state(&sim_node.node);
                                 for resp in responses {
                                     to_send.push((sim_node.node.advertised_address, resp))
                                 }
@@ -434,4 +444,20 @@ impl Sim {
         }
         violations
     }
+}
+
+/// Log a node's state after it handled an event. Called inside the event's span, so the
+/// entry carries `t_ms` and `node` automatically.
+fn log_node_state(node: &Node) {
+    debug!(
+        target: targets::NODE_STATE,
+        incarnation = node.incarnation(),
+        members = %join(node.members().values()),
+        buffer = %join(node.update_buffer().values()),
+    );
+}
+
+/// Join anything displayable into one comma-separated string.
+fn join<T: std::fmt::Display>(items: impl Iterator<Item = T>) -> String {
+    items.map(|item| item.to_string()).collect::<Vec<_>>().join(", ")
 }

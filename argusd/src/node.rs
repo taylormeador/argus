@@ -53,7 +53,7 @@ pub struct Peer {
 }
 
 #[derive(Serialize, Deserialize, Copy, Clone, PartialEq, Debug)]
-struct Member {
+pub(crate) struct Member {
     peer: Peer,
     pub state: MemberState,
     incarnation: u64,
@@ -140,6 +140,16 @@ impl Node {
         self.members.clone()
     }
 
+    /// This node's own incarnation number.
+    pub fn incarnation(&self) -> u64 {
+        self.incarnation
+    }
+
+    /// The buffer of recent membership updates waiting to be piggybacked.
+    pub fn update_buffer(&self) -> &BTreeMap<Peer, UpdateBufferEntry> {
+        &self.membership_updates
+    }
+
     pub fn member_states(&self) -> BTreeMap<Peer, MemberState> {
         let mut member_states = BTreeMap::new();
         for (peer, member) in self.members.iter() {
@@ -165,8 +175,8 @@ impl Node {
                         // There's a case where the current target is already marked dead since we could have drawn it in a prior
                         // protocol and it completed the suspicion subprotocol during this period.
                         // Checking the existing state also prevents us from restarting the timer every time it is selected as the protocol peer.
-                        info!("member suspected: {}", ping.peer.address);
                         if member.state == MemberState::Alive {
+                            info!("member suspected: {}", ping.peer.address);
                             let updated_member = Member {
                                 peer: ping.peer,
                                 state: MemberState::Suspect,
@@ -504,6 +514,7 @@ impl Node {
         match self.members.get(&incoming.from) {
             Some(_) => {}
             None => {
+                debug!("member added {}", incoming.from);
                 let member = Member {
                     peer: incoming.from,
                     state: MemberState::Alive,
@@ -542,6 +553,18 @@ impl std::fmt::Display for MemberState {
             MemberState::Dead => "Dead",
         };
         write!(f, "{name}")
+    }
+}
+
+impl std::fmt::Display for Member {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {} #{}", self.peer, self.state, self.incarnation)
+    }
+}
+
+impl std::fmt::Display for UpdateBufferEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} sent:{}", self.member, self.piggyback_count)
     }
 }
 

@@ -38,3 +38,10 @@ pub const SIM_DELIVER: &str = "sim::deliver";
 
 /// A fault being applied during the run. Fields: `t_ms`, `node`, `fault` ("down" or "up").
 pub const SIM_FAULT: &str = "sim::fault";
+
+/// A node's state right after it handles a tick or a message, logged inside that event's
+/// span (so it carries `t_ms` and `node`). Only the "after" is logged: a node's state before
+/// an event is its previous snapshot. Fields: `incarnation` (the node's own), `members`
+/// (each as `address state #incarnation`), `buffer` (each update as
+/// `address state #incarnation sent:<times piggybacked>`).
+pub const NODE_STATE: &str = "sim::state";
