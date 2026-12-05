@@ -6,7 +6,7 @@
             "request": "launch",
             "name": "Debug argus-sim",
             "cargo": {
-                "args": ["build", "--bin=argus-sim", "--package=argus-sim"],
+                "args": ["build", "--bin=argus-sim", "--package=argusd", "--features=sim"],
                 "filter": {
                     "name": "argus-sim",
                     "kind": "bin"

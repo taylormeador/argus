@@ -1,4 +1,4 @@
-use argusd::node::{Incoming, MemberState, Node, Outgoing, Peer};
+use crate::node::{Incoming, MemberState, Node, Outgoing, Peer};
 use rand::RngExt;
 use rand::SeedableRng;
 use rand::prelude::IteratorRandom;
@@ -14,7 +14,7 @@ pub struct Sim {
     violations: Vec<Violation>,
     rng: StdRng,
     queue: BTreeMap<Instant, Vec<Event>>,
-    sim_nodes: BTreeMap<argusd::node::Peer, SimNode>,
+    sim_nodes: BTreeMap<crate::node::Peer, SimNode>,
     driver_tick_length: Duration,
     sim_end: Instant,
 }
@@ -98,8 +98,8 @@ impl SimReport {
 // A pair of Incoming/Outgoing structs, packaging the req/resp that the driver normally handles
 #[derive(Debug)]
 struct DeliveryData {
-    to: argusd::node::Peer,
-    incoming: argusd::node::Incoming,
+    to: crate::node::Peer,
+    incoming: crate::node::Incoming,
 }
 
 impl Sim {

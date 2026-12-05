@@ -1,3 +1,3 @@
 [workspace]
-members = ["argusd", "argus-sim"]
+members = ["argusd"]
 resolver = "3"

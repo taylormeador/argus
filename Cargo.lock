@@ -12,16 +12,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "argus-sim"
-version = "0.1.0"
-dependencies = [
- "argusd",
- "rand",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "argusd"
 version = "0.1.0"
 dependencies = [

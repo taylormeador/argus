@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info};
 
-mod simulator;
+use argusd::simulator;
 
 fn main() {
     tracing_subscriber::fmt()
