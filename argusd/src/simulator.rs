@@ -1,5 +1,5 @@
-use crate::targets;
 use crate::node::{Incoming, MemberState, Node, Outgoing, Peer};
+use crate::targets;
 use rand::RngExt;
 use rand::SeedableRng;
 use rand::prelude::IteratorRandom;
@@ -26,15 +26,14 @@ struct SimNode {
     state: SimNodeState,
 }
 
-// TODO eventually this should be something like paused, offline, crashed, restarted
+// See comments on Event for explanation of fault pairs that produce these states
 #[derive(Debug, PartialEq)]
 enum SimNodeState {
-    Up,
-    // TODO this is functionally the same as Down I think?
-    // Paused,      // Cannot process ticks or network
+    Up,          // Normal functioning
     Offline,     // Unreachable via network from anywhere
     Partitioned, // Unreachable via network from nodes outside partition
-    Down,        // Cannot process ticks or network requests because it's crashed, rebooting, etc.
+    Crashed,     // Cannot process ticks or network
+    Paused,      // Cannot process ticks or network
 }
 
 impl SimNodeState {
@@ -43,26 +42,56 @@ impl SimNodeState {
             SimNodeState::Up => MemberState::Alive,
             SimNodeState::Offline => MemberState::Dead,
             SimNodeState::Partitioned => MemberState::Dead, // This is not a terminal state, partitions will heal before quiet phase
-            SimNodeState::Down => MemberState::Dead,
+            SimNodeState::Crashed => MemberState::Dead,
+            SimNodeState::Paused => MemberState::Dead,
         }
     }
 }
 
 impl SimNode {
     fn is_deliverable(&self) -> bool {
-        self.state == SimNodeState::Up // TODO or node is in same partition
+        match self.state {
+            SimNodeState::Up => true,
+            SimNodeState::Offline => false,
+            SimNodeState::Partitioned => true, // It's on the caller to determine reachability
+            SimNodeState::Crashed => false,
+            SimNodeState::Paused => false,
+        }
+    }
+
+    // See comments on Event for explanation of fault pairs that produce these states
+    fn is_tickable(&self) -> bool {
+        match self.state {
+            SimNodeState::Up => true,
+            SimNodeState::Offline => true,
+            SimNodeState::Partitioned => true,
+            SimNodeState::Crashed => false,
+            SimNodeState::Paused => false,
+        }
     }
 }
 
-// TODO could eventually have OS pause, network partition, node failure, etc as events
+// Fault Pairs:
+// Crash/Restart simulates a node process actually dying and losing its memory. It cannot send/receive messages or tick while crashed.
+// Pause/Resume simulates a node experiencing an OS pause, but the process continues with its memory intact. It cannot send/receive messages or tick while paused.
+// NetworkDown/NetworkUp simulates a node losing network connectivity, but the process is still running. It cannot send/receive messages but it can tick.
+// NetworkPartition/NetworkHeal simulates a partition forming. Only nodes in that state are able to send/receive messages to each other, and are unable to send/receive to nodes not partitioned.
+// These events correlate with SimNodeState.
 #[derive(Debug)]
 enum Event {
+    // Driver events
     Delivery(DeliveryData),
     Tick(Instant),
-    NodeDown(Peer),
-    NodeUp(Peer),
+
+    // Fault pairs
+    NodeCrash(Peer),
+    NodeBoot(Peer),
+    // NodePause(Peer),
+    // NodeResume(Peer),
     // NetworkDown(Peer),
     // NetworkUp(Peer),
+    // NetworkPartition(Peer),
+    // NetworkHeal(Peer)
 }
 
 /// Something that went wrong in a run: when, where, and what.
@@ -181,8 +210,8 @@ impl Sim {
 
             // TODO random fault type
             // TODO Randomly let some nodes remain down.
-            let start_event = Event::NodeDown(peer);
-            let end_event = Event::NodeUp(peer);
+            let start_event = Event::NodeCrash(peer);
+            let end_event = Event::NodeBoot(peer);
 
             let fault_duration = Duration::from_millis(rng.random_range(250..25000));
             let fault_end = quiet_start.min(t + fault_duration);
@@ -195,10 +224,10 @@ impl Sim {
             let t_ms = (*time - now).as_millis() as u64;
             for event in events {
                 match event {
-                    Event::NodeDown(peer) => {
+                    Event::NodeCrash(peer) => {
                         debug!(target: targets::SIM_PLAN, t_ms, node = %peer, fault = "down")
                     }
-                    Event::NodeUp(peer) => {
+                    Event::NodeBoot(peer) => {
                         debug!(target: targets::SIM_PLAN, t_ms, node = %peer, fault = "up")
                     }
                     _ => {}
@@ -218,6 +247,7 @@ impl Sim {
         }
     }
 
+    /// Driver loop. Controls the simulation and simulates the network interactions and driver code from the actual binary.
     pub fn run(&mut self) -> SimReport {
         info!(target: targets::SIM_RUN, seed = self.seed, "simulation started");
         loop {
@@ -237,17 +267,19 @@ impl Sim {
                             to = %data.to,
                             msg = %data.incoming.envelope,
                         );
-                        let Some(sim_node) = self.sim_nodes.get_mut(&data.to) else {
-                            panic!("no sim_node found for Delivery")
+
+                        let is_deliverable = self.can_deliver(&data.incoming.from, &data.to);
+                        let Some(target_sim_node) = self.sim_nodes.get_mut(&data.to) else {
+                            panic!("no target_sim_node found for Delivery")
                         };
                         let mut to_send = Vec::new();
-                        if sim_node.is_deliverable() {
-                            let responses = sim_node.node.handle_message(data.incoming, now);
+                        if is_deliverable {
+                            let responses = target_sim_node.node.handle_message(data.incoming, now);
                             for resp in responses {
-                                to_send.push((sim_node.node.advertised_address, resp))
+                                to_send.push((target_sim_node.node.advertised_address, resp))
                             }
                         }
-                        self.send(to_send, now);
+                        self.queue_send(to_send, now);
                     }
                     Event::Tick(now) => {
                         // Queue the next tick. TODO add jitter, pauses, etc
@@ -265,21 +297,23 @@ impl Sim {
                             let _span =
                                 info_span!("tick", t_ms, node = %sim_node.node.advertised_address)
                                     .entered();
-                            let responses = sim_node.node.handle_tick(now);
-                            for resp in responses {
-                                to_send.push((sim_node.node.advertised_address, resp))
+                            if sim_node.is_tickable() {
+                                let responses = sim_node.node.handle_tick(now);
+                                for resp in responses {
+                                    to_send.push((sim_node.node.advertised_address, resp))
+                                }
                             }
                         }
-                        self.send(to_send, now);
+                        self.queue_send(to_send, now);
                     }
-                    Event::NodeDown(peer) => {
+                    Event::NodeCrash(peer) => {
                         let Some(sim_node) = self.sim_nodes.get_mut(&peer) else {
                             panic!("no sim_node found for {:#?}", event);
                         };
-                        sim_node.state = SimNodeState::Down;
+                        sim_node.state = SimNodeState::Crashed;
                         info!(target: targets::SIM_FAULT, t_ms, node = %peer, fault = "down");
                     }
-                    Event::NodeUp(peer) => {
+                    Event::NodeBoot(peer) => {
                         let Some(sim_node) = self.sim_nodes.get_mut(&peer) else {
                             panic!("no sim_node found for {:#?}", event);
                         };
@@ -313,7 +347,8 @@ impl Sim {
         (t - self.start).as_millis()
     }
 
-    fn send(&mut self, responses: Vec<(Peer, Outgoing)>, now: Instant) {
+    /// Simulates the driver handing the message to the network. It may or may not ever be delivered.
+    fn queue_send(&mut self, responses: Vec<(Peer, Outgoing)>, now: Instant) {
         for (peer, outgoing) in responses {
             let incoming = Incoming {
                 from: peer,
@@ -334,6 +369,36 @@ impl Sim {
                 .or_default()
                 .push(Event::Delivery(delivery_data));
         }
+    }
+
+    // Called at time of delivery to determine if the message should actually be delivered.
+    // There is a delay between when `from` queued the send and when we make this check.
+    // We know `from` was alive when it queued the message, but we don't know if it was able to reach this node on the network.
+    // This checks for a network route between the nodes, and that `to` is alive.
+    // We could have a case where the route did not exist at the time of send but does exist at the time of delivery.
+    // This case is too complicated to model and does not really provide much benefit since the sending node is not aware of the network in the first place.
+    fn can_deliver(&self, from: &Peer, to: &Peer) -> bool {
+        let Some(sender_sim_node) = self.sim_nodes.get(from) else {
+            panic!("no sender_sim_node found for Delivery")
+        };
+        let Some(target_sim_node) = self.sim_nodes.get(to) else {
+            panic!("no target_sim_node found for Delivery")
+        };
+
+        // TODO if a node is paused the message should be held and delivered later, simulating the OS buffering the network packets.
+        // Eventually there could be a cap on the buffer as well. Maybe too complicated.
+
+        if !target_sim_node.is_deliverable() {
+            return false;
+        }
+
+        // Routes exist between two partitioned nodes.
+        if target_sim_node.state == SimNodeState::Partitioned {
+            if sender_sim_node.state != SimNodeState::Partitioned {
+                return false;
+            }
+        }
+        true
     }
 
     /// Rules that must hold after every event. Returns any that are broken.
