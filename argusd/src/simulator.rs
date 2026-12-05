@@ -1,3 +1,4 @@
+use crate::targets;
 use crate::node::{Incoming, MemberState, Node, Outgoing, Peer};
 use rand::RngExt;
 use rand::SeedableRng;
@@ -6,7 +7,7 @@ use rand::rngs::StdRng;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, info_span, warn};
 
 pub struct Sim {
     seed: u64,
@@ -189,7 +190,21 @@ impl Sim {
             queue.entry(t).or_default().push(start_event);
             queue.entry(fault_end).or_default().push(end_event);
         }
-        info!("{:#?}", queue);
+        // Log the fault plan, one line per scheduled fault event.
+        for (time, events) in queue.iter() {
+            let t_ms = (*time - now).as_millis() as u64;
+            for event in events {
+                match event {
+                    Event::NodeDown(peer) => {
+                        debug!(target: targets::SIM_PLAN, t_ms, node = %peer, fault = "down")
+                    }
+                    Event::NodeUp(peer) => {
+                        debug!(target: targets::SIM_PLAN, t_ms, node = %peer, fault = "up")
+                    }
+                    _ => {}
+                }
+            }
+        }
 
         Sim {
             seed: rng_seed,
@@ -204,18 +219,24 @@ impl Sim {
     }
 
     pub fn run(&mut self) -> SimReport {
-        info!("===== Starting Simulation =====");
+        info!(target: targets::SIM_RUN, seed = self.seed, "simulation started");
         loop {
             let Some((now, events)) = self.queue.pop_first() else {
-                info!("No more events in queue");
-                info!("===== End Simulation =====");
+                info!(target: targets::SIM_RUN, t_ms = self.sim_ms(self.sim_end), "no more events, simulation ended");
                 break;
             };
+            let t_ms = self.sim_ms(now) as u64;
 
             for event in events {
                 match event {
                     Event::Delivery(data) => {
-                        info!("{:?}", data);
+                        let _span = info_span!("deliver", t_ms, node = %data.to).entered();
+                        debug!(
+                            target: targets::SIM_DELIVER,
+                            from = %data.incoming.from,
+                            to = %data.to,
+                            msg = %data.incoming.envelope,
+                        );
                         let Some(sim_node) = self.sim_nodes.get_mut(&data.to) else {
                             panic!("no sim_node found for Delivery")
                         };
@@ -241,6 +262,9 @@ impl Sim {
                         // Send the tick to each node
                         let mut to_send = Vec::new();
                         for sim_node in self.sim_nodes.values_mut() {
+                            let _span =
+                                info_span!("tick", t_ms, node = %sim_node.node.advertised_address)
+                                    .entered();
                             let responses = sim_node.node.handle_tick(now);
                             for resp in responses {
                                 to_send.push((sim_node.node.advertised_address, resp))
@@ -253,14 +277,14 @@ impl Sim {
                             panic!("no sim_node found for {:#?}", event);
                         };
                         sim_node.state = SimNodeState::Down;
-                        debug!("node {:#?} down", peer);
+                        info!(target: targets::SIM_FAULT, t_ms, node = %peer, fault = "down");
                     }
                     Event::NodeUp(peer) => {
                         let Some(sim_node) = self.sim_nodes.get_mut(&peer) else {
                             panic!("no sim_node found for {:#?}", event);
                         };
                         sim_node.state = SimNodeState::Up;
-                        debug!("node {:#?} up", peer);
+                        info!(target: targets::SIM_FAULT, t_ms, node = %peer, fault = "up");
                     }
                 };
 

@@ -1,0 +1,40 @@
+//! Log targets and the logging strategy.
+//!
+//! # Strategy
+//!
+//! Logs are structured `tracing` events, not formatted strings. Each one carries named
+//! fields, so the output can be filtered and queried rather than read top to bottom.
+//!
+//! **Two outputs** (set up in the `argus-sim` binary):
+//! - **Console:** compact and quiet by default. Turn things on with `RUST_LOG`, e.g.
+//!   `RUST_LOG=info,sim::deliver=debug`. Filters match by prefix, so `sim=debug` enables
+//!   every `sim::*` target.
+//! - **JSON trace file:** every event at debug and above, from all targets, written to
+//!   `runs/seed-<seed>.jsonl`. This is where to debug a run. Query it with `jq`, e.g.
+//!   `jq 'select(.span.node == "10.0.0.1:8080")' runs/seed-42.jsonl`.
+//!
+//! **Spans carry the context.** The simulator handles each delivery inside a `deliver`
+//! span and each per-node tick inside a `tick` span. Both carry `t_ms` (sim time since
+//! start) and `node`. Anything logged while handling that event, including logs inside
+//! the core, gets those fields automatically, so log lines never need to repeat them.
+//!
+//! **Field conventions:** `field = %value` records the `Display` form (short, e.g. a
+//! `Peer` as `10.0.0.1:8080`), and `field = ?value` records the `Debug` form (everything).
+//!
+//! **Targets** are the constants below. Use them with `target: targets::NAME` so the list
+//! stays in one place. Logs without an explicit target use their module path, e.g. the
+//! core's logs use `argusd::node`.
+
+/// Start and end of a simulation run. Fields: `seed` at start, `t_ms` at end.
+pub const SIM_RUN: &str = "sim::run";
+
+/// The fault plan, logged once at construction, one event per scheduled fault.
+/// Fields: `t_ms`, `node`, `fault` ("down" or "up").
+pub const SIM_PLAN: &str = "sim::plan";
+
+/// A message being delivered to a node. Fields: `from`, `to`, `msg` (the message plus
+/// any piggybacked gossip).
+pub const SIM_DELIVER: &str = "sim::deliver";
+
+/// A fault being applied during the run. Fields: `t_ms`, `node`, `fault` ("down" or "up").
+pub const SIM_FAULT: &str = "sim::fault";

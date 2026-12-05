@@ -254,6 +254,8 @@ impl Node {
             if (now - *time_suspected) > timeout_duration {
                 // This Member has been suspected for longer than the timeout, mark it `dead`
                 if let Some(member) = self.members.get(suspect) {
+                    // TODO add info log here
+                    info!("member dead: {}", member.peer.address);
                     let updated_member = Member {
                         peer: member.peer,
                         state: MemberState::Dead,
@@ -514,6 +516,49 @@ impl Node {
 }
 
 // Test-only accessor so tests outside this module can inspect the member list.
+// Short, human-readable forms used in logs and traces. `Debug` still shows everything.
+
+impl std::fmt::Display for Peer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.address)
+    }
+}
+
+impl std::fmt::Display for Message {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Message::Ping(seq) => write!(f, "Ping({seq})"),
+            Message::Ack(seq) => write!(f, "Ack({seq})"),
+            Message::PingReq(req) => write!(f, "PingReq({} -> {})", req.seq, req.target),
+        }
+    }
+}
+
+impl std::fmt::Display for MemberState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            MemberState::Alive => "Alive",
+            MemberState::Suspect => "Suspect",
+            MemberState::Dead => "Dead",
+        };
+        write!(f, "{name}")
+    }
+}
+
+impl std::fmt::Display for Envelope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)?;
+        for member in &self.piggyback {
+            write!(
+                f,
+                " [{} {} #{}]",
+                member.peer, member.state, member.incarnation
+            )?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 impl Node {
     pub fn member_peers(&self) -> Vec<Peer> {
