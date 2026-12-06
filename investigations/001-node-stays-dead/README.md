@@ -102,8 +102,54 @@ Full state sync. This idea comes from researching how memberlist and other prod 
 
 ## Fix
 
-TODO
+| | |
+|---|---|
+| Commit | `18cfa5ddf565e413cd294446bd0da4e03891135d` |
+| Files | `argusd/src/node.rs`, `argusd/src/simulator.rs` |
 
 ## Verification
 
-TODO
+Same seed, toolchain and run parameters as the reproduction, at the fix commit:
+
+```sh
+git checkout 18cfa5d
+cargo run --bin argus-sim --features sim
+```
+
+Expected output: `seed 42: passed (trace: runs/seed-42.jsonl)`.
+
+### Trace
+
+`seed-42-fixed.jsonl.gz` is the full trace of this run (1,999 events). Two runs at
+the fix commit produced identical traces, apart from the wall-clock `timestamp` field.
+The fault plan is the same as in the failing run:
+
+| t_ms | Node | Fault |
+|---|---|---|
+| 11000 | 10.0.0.1 | down |
+| 20000 | 10.0.0.0 | down |
+| 25000 | 10.0.0.1 | up |
+| 25000 | 10.0.0.0 | up |
+
+How each node's view of .1 changed after the reboots:
+
+```sh
+zcat seed-42-fixed.jsonl.gz | jq -c 'select(.target=="sim::state" and .span.node!="10.0.0.1:8080" and .span.t_ms>=25000) | [.span.t_ms, .span.node, (.fields.members | capture("10.0.0.1:8080 (?<s>\\w+ #\\d)").s)]'
+```
+
+| t_ms | Event |
+|---|---|
+| 25000 | .2 has .1 as `Dead #0` |
+| 25009 | .0 (rebooted, empty view) learns .1 as `Alive #0` from .1's join sync |
+| 30101 | .2's periodic sync reaches .0; .0 now has .1 as `Dead #0` |
+| 31111 | .1 receives `[10.0.0.1:8080 Dead #0]` piggybacked on an Ack from .0 and refutes (incarnation 1) |
+| 32103 | .0 has .1 as `Alive #1` |
+| 33101 | .2 has .1 as `Alive #1` |
+
+Final member lists at t=49900:
+
+| Node | Members |
+|---|---|
+| 10.0.0.0 | `10.0.0.1 Alive #1`, `10.0.0.2 Alive #0` |
+| 10.0.0.1 | `10.0.0.0 Alive #1`, `10.0.0.2 Alive #0` |
+| 10.0.0.2 | `10.0.0.0 Alive #1`, `10.0.0.1 Alive #1` |
