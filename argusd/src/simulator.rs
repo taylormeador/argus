@@ -1,4 +1,4 @@
-use crate::node::{Incoming, MemberState, Node, Outgoing, Peer};
+use crate::node::{Incoming, MemberState, Node, Outgoing, Peer, SWIMConfig};
 use crate::targets;
 use rand::RngExt;
 use rand::SeedableRng;
@@ -14,15 +14,14 @@ const SEED_PEER: Peer = Peer {
 };
 
 pub struct Sim {
-    seed: u64,
     start: Instant, // sim time 0, used to report times as an offset
     violations: Vec<Violation>,
-    rng_seed: u64,
     rng: StdRng,
     queue: BTreeMap<Instant, Vec<Event>>,
     sim_nodes: BTreeMap<crate::node::Peer, SimNode>,
-    driver_tick_length: Duration,
     sim_end: Instant,
+    sim_config: SimConfig,
+    swim_config: SWIMConfig,
 }
 
 #[derive(Debug)]
@@ -137,22 +136,24 @@ struct DeliveryData {
     incoming: crate::node::Incoming,
 }
 
+#[derive(Debug)]
+pub struct SimConfig {
+    pub rng_seed: u64,
+    pub num_chaos_periods: u32,
+    pub num_quiet_periods: u32,
+    pub driver_tick_length: Duration,
+    pub num_nodes: u8,
+}
+
 impl Sim {
-    pub fn new(
-        rng_seed: u64,
-        protocol_period: Duration,
-        num_chaos_periods: u32,
-        num_quiet_periods: u32,
-        driver_tick_length: Duration,
-        num_nodes: u8,
-    ) -> Self {
+    pub fn new(sim_config: SimConfig, swim_config: SWIMConfig) -> Self {
         let now = Instant::now();
-        let mut rng = StdRng::seed_from_u64(rng_seed);
+        let mut rng = StdRng::seed_from_u64(sim_config.rng_seed);
 
         // Create nodes, up to 256
         let mut sim_nodes = BTreeMap::new();
-        for i in 0..num_nodes {
-            let node = Self::make_node(i, rng_seed, now);
+        for i in 0..sim_config.num_nodes {
+            let node = Self::make_node(i, sim_config.rng_seed, now, swim_config);
             sim_nodes.insert(
                 Peer {
                     address: node.advertised_address.address,
@@ -171,8 +172,8 @@ impl Sim {
         // Each sim ends with a "quiet phase" where no faults are introduced.
         // All faults (except for a node crash) will be "healed" at or before the beginning of the quiet phase.
         // This lets the dust settle, so to speak, and allows time for mesh state to converge.
-        let quiet_start = now + (protocol_period * num_chaos_periods);
-        let sim_end = quiet_start + (protocol_period * num_quiet_periods);
+        let quiet_start = now + (swim_config.protocol_period * sim_config.num_chaos_periods);
+        let sim_end = quiet_start + (swim_config.protocol_period * sim_config.num_quiet_periods);
 
         // Seed in fault/recovery pairs, up to the start of the quiet phase.
         // We start at t = now() and perform a loop:
@@ -229,19 +230,18 @@ impl Sim {
         }
 
         Sim {
-            seed: rng_seed,
             start: now,
             violations: Vec::new(),
             rng,
-            rng_seed,
             queue,
             sim_nodes,
-            driver_tick_length,
             sim_end,
+            sim_config,
+            swim_config,
         }
     }
 
-    fn make_node(i: u8, rng_seed: u64, now: Instant) -> Node {
+    fn make_node(i: u8, rng_seed: u64, now: Instant, swim_config: SWIMConfig) -> Node {
         let advertised_address = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, i)), 8080);
 
         // All nodes get the 0th node as a seed, except the 0th node
@@ -251,12 +251,18 @@ impl Sim {
             peers = vec![SEED_PEER];
         }
 
-        Node::new(advertised_address, now, rng_seed + i as u64, peers)
+        Node::new(
+            advertised_address,
+            now,
+            rng_seed + i as u64,
+            peers,
+            swim_config,
+        )
     }
 
     /// Driver loop. Controls the simulation and simulates the network interactions and driver code from the actual binary.
     pub fn run(&mut self) -> SimReport {
-        info!(target: targets::SIM_RUN, seed = self.seed, "simulation started");
+        info!(target: targets::SIM_RUN, seed = self.sim_config.rng_seed, "simulation started");
         loop {
             let Some((now, events)) = self.queue.pop_first() else {
                 info!(target: targets::SIM_RUN, t_ms = self.sim_ms(self.sim_end), "no more events, simulation ended");
@@ -299,7 +305,7 @@ impl Sim {
                     }
                     Event::Tick(now) => {
                         // Queue the next tick. TODO add jitter, pauses, etc
-                        let next_tick = now + self.driver_tick_length;
+                        let next_tick = now + self.sim_config.driver_tick_length;
                         if next_tick < self.sim_end {
                             self.queue
                                 .entry(next_tick)
@@ -342,7 +348,8 @@ impl Sim {
                         let Some(i) = last_octet else {
                             panic!("address should always be ipv4");
                         };
-                        sim_node.node = Self::make_node(i, self.rng_seed, now);
+                        sim_node.node =
+                            Self::make_node(i, self.sim_config.rng_seed, now, self.swim_config);
                         info!(target: targets::SIM_FAULT, t_ms, node = %peer, fault = "up");
                     }
                 };
@@ -363,7 +370,7 @@ impl Sim {
 
     fn report(&mut self) -> SimReport {
         SimReport {
-            seed: self.seed,
+            seed: self.sim_config.rng_seed,
             violations: std::mem::take(&mut self.violations),
         }
     }

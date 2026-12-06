@@ -2,17 +2,18 @@ use std::fs::{self, File};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use argusd::node::SWIMConfig;
 use argusd::simulator;
 use tracing_subscriber::filter::{EnvFilter, LevelFilter};
 use tracing_subscriber::prelude::*;
 
 fn main() {
-    let seed = 42;
+    let rng_seed = 42;
 
     // Every run writes its full trace (debug and above, all targets) to a JSON Lines file.
     // Inspect it with e.g. `jq 'select(.span.node == "10.0.0.1:8080")' runs/seed-42.jsonl`
     fs::create_dir_all("runs").expect("could not create runs/ directory");
-    let trace_path = format!("runs/seed-{seed}.jsonl");
+    let trace_path = format!("runs/seed-{rng_seed}.jsonl");
     let trace_file = File::create(&trace_path).expect("could not create trace file");
 
     let console = tracing_subscriber::fmt::layer()
@@ -29,14 +30,28 @@ fn main() {
         .with(json)
         .init();
 
-    let mut sim = simulator::Sim::new(
-        seed,
-        Duration::from_secs(1),
-        25,
-        25,
-        Duration::from_millis(100),
-        3,
-    );
+    let num_chaos_periods = 25;
+    let num_quiet_periods = 25;
+    let driver_tick_length = Duration::from_millis(10);
+    let num_nodes = 3;
+    let sim_config = simulator::SimConfig {
+        rng_seed,
+        num_chaos_periods,
+        num_quiet_periods,
+        driver_tick_length,
+        num_nodes,
+    };
+
+    let swim_config = SWIMConfig {
+        protocol_period: Duration::from_millis(1000),
+        ping_timeout: Duration::from_millis(500),
+        sync_interval: Duration::from_secs(15),
+        piggyback_lambda: 4,
+        suspect_timeout_lambda: 5,
+        probing_subgroup_size: 3,
+    };
+
+    let mut sim = simulator::Sim::new(sim_config, swim_config);
     let report = sim.run();
     if report.passed() {
         println!("seed {}: passed (trace: {trace_path})", report.seed);

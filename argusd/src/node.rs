@@ -8,13 +8,6 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info};
 
-const PROTOCOL_PERIOD: Duration = Duration::from_millis(1000); // TODO define in terms of ticks?
-const PING_TIMEOUT: Duration = Duration::from_millis(75); // TODO define in terms of ticks?
-const PROBING_SUBGROUP_SIZE: usize = 3;
-const PIGGYBACK_LAMBDA: u32 = 4;
-const SUSPECT_TIMEOUT_LAMBDA: u32 = 5;
-const SYNC_TIMEOUT: Duration = Duration::from_secs(30);
-
 type ProtocolSequence = u64;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
@@ -85,16 +78,26 @@ struct ProtocolPing {
     ack: bool,
 }
 
+/// Holds tunable parameters
+#[derive(Debug, Clone, Copy)]
+pub struct SWIMConfig {
+    pub protocol_period: Duration,
+    pub ping_timeout: Duration,
+    pub sync_interval: Duration,
+    pub piggyback_lambda: u32,
+    pub suspect_timeout_lambda: u32,
+    pub probing_subgroup_size: usize,
+}
+
 #[derive(Debug)]
 pub struct Node {
     pub advertised_address: Peer,
-    protocol_period: Duration,
+    config: SWIMConfig,
     protocol_start: Instant,
     is_protocol_indirect_probe_started: bool,
     ping_sequence: u64, // incremented each time a ping is sent, direct or on behalf of another peer
     protocol_pings: Vec<ProtocolPing>, // the pings + ping-reqs we sent this period
     members: BTreeMap<Peer, Member>,
-    // TODO could we just store the update buffer fields on Member and do away with membership_updates?
     membership_updates: BTreeMap<Peer, UpdateBufferEntry>, // buffer of recent updates to membership list
     suspect_instants: BTreeMap<Peer, Instant>, // keeps track of when we marked a Peer as suspect
     incarnation: u64,                          // incremented according to suspicion protocol
@@ -108,6 +111,7 @@ impl Node {
         now: Instant,
         rng_seed: u64,
         peers: Vec<Peer>,
+        swim_config: SWIMConfig,
     ) -> Self {
         let mut members = BTreeMap::new();
         for peer in peers {
@@ -127,7 +131,7 @@ impl Node {
         let rng = StdRng::seed_from_u64(rng_seed);
         Node {
             advertised_address: self_peer,
-            protocol_period: PROTOCOL_PERIOD,
+            config: swim_config,
             protocol_start: now,
             is_protocol_indirect_probe_started: false,
             ping_sequence: 0,
@@ -198,7 +202,7 @@ impl Node {
         }
 
         // Start new protocol
-        self.protocol_start = self.protocol_start + self.protocol_period; // TODO what if we are really slow/behind?
+        self.protocol_start = self.protocol_start + self.config.protocol_period; // TODO what if we are really slow/behind?
         self.ping_sequence = self.ping_sequence + 1;
         self.protocol_pings = Vec::new();
         self.is_protocol_indirect_probe_started = false;
@@ -232,7 +236,7 @@ impl Node {
         self.is_protocol_indirect_probe_started = true;
 
         // The probing subgroup consists of a predetermined minimum amount of non-dead members
-        let k = std::cmp::min(PROBING_SUBGROUP_SIZE, self.members.len());
+        let k = std::cmp::min(self.config.probing_subgroup_size, self.members.len());
         let non_dead_members = self
             .members
             .values()
@@ -263,8 +267,9 @@ impl Node {
     }
 
     fn handle_suspects(&mut self, now: Instant) {
-        let timeout_duration =
-            SUSPECT_TIMEOUT_LAMBDA * ((self.members.len() + 1).ilog2()) * self.protocol_period;
+        let timeout_duration = self.config.suspect_timeout_lambda
+            * ((self.members.len() + 1).ilog2())
+            * self.config.protocol_period;
         for (suspect, time_suspected) in self.suspect_instants.clone().iter() {
             if (now - *time_suspected) > timeout_duration {
                 // This Member has been suspected for longer than the timeout, mark it `dead`
@@ -293,7 +298,10 @@ impl Node {
         let first_ping = self.protocol_pings.first().copied();
 
         if let Some(ping) = first_ping {
-            if !ping.ack && elapsed > PING_TIMEOUT && !self.is_protocol_indirect_probe_started {
+            if !ping.ack
+                && elapsed > self.config.ping_timeout
+                && !self.is_protocol_indirect_probe_started
+            {
                 debug!("ping timed out for {:?}", ping.peer);
                 outgoing_messages.extend(self.get_ping_reqs(ping))
             }
@@ -302,13 +310,15 @@ impl Node {
         self.handle_suspects(now);
 
         // start_protocol() needs to be called after the above helpers because it can alter first_ping and then the other cases will have stale data
-        if elapsed > self.protocol_period {
+        if elapsed > self.config.protocol_period {
             debug!("protocol_period ended");
             outgoing_messages.extend(self.start_protocol(first_ping, now))
         }
 
         // Build sync message and send to a random alive peer
-        let sync_due = self.last_sync.is_none_or(|ts| now - ts > SYNC_TIMEOUT);
+        let sync_due = self
+            .last_sync
+            .is_none_or(|ts| now - ts > self.config.sync_interval);
         if sync_due {
             if let Some(alive_peer) = self.get_random_alive_peer() {
                 let piggyback = self.get_sync_piggyback();
@@ -452,7 +462,7 @@ impl Node {
         // loop through all updates checking if they need pruning, only adding up to `num_updates` to the return value.
         let num_updates = std::cmp::min(update_buffer.len(), 10); // TODO what is the upper bound for piggybacks?
         let mut piggyback = Vec::new();
-        let piggyback_limit = PIGGYBACK_LAMBDA * ((self.members.len() + 1).ilog2());
+        let piggyback_limit = self.config.piggyback_lambda * ((self.members.len() + 1).ilog2());
         for update in update_buffer {
             match self.membership_updates.get_mut(&update.member.peer) {
                 Some(membership_update) => {
