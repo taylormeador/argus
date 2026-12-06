@@ -9,10 +9,15 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, info_span, warn};
 
+const SEED_PEER: Peer = Peer {
+    address: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8080),
+};
+
 pub struct Sim {
     seed: u64,
     start: Instant, // sim time 0, used to report times as an offset
     violations: Vec<Violation>,
+    rng_seed: u64,
     rng: StdRng,
     queue: BTreeMap<Instant, Vec<Event>>,
     sim_nodes: BTreeMap<crate::node::Peer, SimNode>,
@@ -139,7 +144,7 @@ impl Sim {
         num_chaos_periods: u32,
         num_quiet_periods: u32,
         driver_tick_length: Duration,
-        num_nodes: u64,
+        num_nodes: u8,
     ) -> Self {
         let now = Instant::now();
         let mut rng = StdRng::seed_from_u64(rng_seed);
@@ -147,22 +152,10 @@ impl Sim {
         // Create nodes, up to 256
         let mut sim_nodes = BTreeMap::new();
         for i in 0..num_nodes {
-            let advertised_address =
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, i as u8)), 8080);
-
-            // TODO for now all nodes get the 0th node as a seed
-            let mut peers = Vec::new();
-            if i > 0 {
-                let peer_address = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8080);
-                peers = vec![Peer {
-                    address: peer_address,
-                }];
-            }
-
-            let node = Node::new(advertised_address, now, rng_seed + i, peers);
+            let node = Self::make_node(i, rng_seed, now);
             sim_nodes.insert(
                 Peer {
-                    address: advertised_address,
+                    address: node.advertised_address.address,
                 },
                 SimNode {
                     node,
@@ -240,11 +233,25 @@ impl Sim {
             start: now,
             violations: Vec::new(),
             rng,
+            rng_seed,
             queue,
             sim_nodes,
             driver_tick_length,
             sim_end,
         }
+    }
+
+    fn make_node(i: u8, rng_seed: u64, now: Instant) -> Node {
+        let advertised_address = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, i)), 8080);
+
+        // All nodes get the 0th node as a seed, except the 0th node
+        // TODO I am realizing that this is problematic but haven't decided how I'm going to change it yet
+        let mut peers = Vec::new();
+        if i > 0 {
+            peers = vec![SEED_PEER];
+        }
+
+        Node::new(advertised_address, now, rng_seed + i as u64, peers)
     }
 
     /// Driver loop. Controls the simulation and simulates the network interactions and driver code from the actual binary.
@@ -328,6 +335,14 @@ impl Sim {
                             panic!("no sim_node found for {:#?}", event);
                         };
                         sim_node.state = SimNodeState::Up;
+                        let last_octet = match sim_node.node.advertised_address.address.ip() {
+                            IpAddr::V4(ipv4) => Some(ipv4.octets()[3]),
+                            IpAddr::V6(_) => None,
+                        };
+                        let Some(i) = last_octet else {
+                            panic!("address should always be ipv4");
+                        };
+                        sim_node.node = Self::make_node(i, self.rng_seed, now);
                         info!(target: targets::SIM_FAULT, t_ms, node = %peer, fault = "up");
                     }
                 };
@@ -459,5 +474,8 @@ fn log_node_state(node: &Node) {
 
 /// Join anything displayable into one comma-separated string.
 fn join<T: std::fmt::Display>(items: impl Iterator<Item = T>) -> String {
-    items.map(|item| item.to_string()).collect::<Vec<_>>().join(", ")
+    items
+        .map(|item| item.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
 }

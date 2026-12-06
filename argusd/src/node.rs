@@ -8,11 +8,12 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info};
 
-const PROTOCOL_PERIOD: Duration = Duration::from_millis(1000);
-const PING_TIMEOUT: Duration = Duration::from_millis(75);
+const PROTOCOL_PERIOD: Duration = Duration::from_millis(1000); // TODO define in terms of ticks?
+const PING_TIMEOUT: Duration = Duration::from_millis(75); // TODO define in terms of ticks?
 const PROBING_SUBGROUP_SIZE: usize = 3;
 const PIGGYBACK_LAMBDA: u32 = 4;
 const SUSPECT_TIMEOUT_LAMBDA: u32 = 5;
+const SYNC_TIMEOUT: Duration = Duration::from_secs(30);
 
 type ProtocolSequence = u64;
 
@@ -27,6 +28,8 @@ pub enum Message {
     Ping(ProtocolSequence),
     Ack(ProtocolSequence),
     PingReq(PingReq),
+    Sync,
+    SyncAck,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -95,6 +98,7 @@ pub struct Node {
     membership_updates: BTreeMap<Peer, UpdateBufferEntry>, // buffer of recent updates to membership list
     suspect_instants: BTreeMap<Peer, Instant>, // keeps track of when we marked a Peer as suspect
     incarnation: u64,                          // incremented according to suspicion protocol
+    last_sync: Option<Instant>, // time when the last Sync message was sent, if any have been sent
     rng: StdRng,
 }
 
@@ -132,6 +136,7 @@ impl Node {
             membership_updates: BTreeMap::new(),
             suspect_instants: BTreeMap::new(),
             incarnation: 0,
+            last_sync: None,
             rng,
         }
     }
@@ -199,7 +204,7 @@ impl Node {
         self.is_protocol_indirect_probe_started = false;
 
         // Ping a random peer, if one exists
-        if let Some(random_peer) = self.get_random_peer() {
+        if let Some(random_peer) = self.get_random_non_dead_peer() {
             let random_ping = ProtocolPing {
                 peer: random_peer,
                 ping_sequence: self.ping_sequence,
@@ -281,7 +286,7 @@ impl Node {
     /// If the protocol period has ended, we need to start a new protocol.
     /// If our ping has timed out, we need to indrectly probe.
     /// If a suspect has timed out, we need to mark it dead.
-    /// TODO does order matter?
+    /// If it has been longer than the sync timeout, we send a sync message.
     pub fn handle_tick(&mut self, now: Instant) -> Vec<Outgoing> {
         let elapsed = now - self.protocol_start;
         let mut outgoing_messages = Vec::new();
@@ -296,12 +301,28 @@ impl Node {
 
         self.handle_suspects(now);
 
-        // start_protocol() needs to be called last because it can alter first_ping and then the other cases will have stale data
+        // start_protocol() needs to be called after the above helpers because it can alter first_ping and then the other cases will have stale data
         if elapsed > self.protocol_period {
             debug!("protocol_period ended");
             outgoing_messages.extend(self.start_protocol(first_ping, now))
         }
 
+        // Build sync message and send to a random alive peer
+        let sync_due = self.last_sync.is_none_or(|ts| now - ts > SYNC_TIMEOUT);
+        if sync_due {
+            if let Some(alive_peer) = self.get_random_alive_peer() {
+                let piggyback = self.get_sync_piggyback();
+                let outgoing = Outgoing {
+                    to: alive_peer,
+                    envelope: Envelope {
+                        message: Message::Sync,
+                        piggyback,
+                    },
+                };
+                self.last_sync = Some(now);
+                outgoing_messages.push(outgoing);
+            }
+        }
         outgoing_messages
     }
 
@@ -309,7 +330,6 @@ impl Node {
         match incoming.envelope.message {
             Message::Ping(seq) => {
                 self.handle_incoming_piggyback(&incoming, now);
-                self.add_member_if_not_exists(&incoming, now);
 
                 return vec![Outgoing {
                     to: incoming.from,
@@ -321,8 +341,6 @@ impl Node {
             }
             Message::Ack(seq) => {
                 self.handle_incoming_piggyback(&incoming, now);
-                // TODO what if this is a late packet, so we still consider the node healthy and therefore a member?
-                self.add_member_if_not_exists(&incoming, now);
 
                 // The Ack could be from a node we probed either directly or indirectly.
                 // It could also be from a sequence other than the one it was created in.
@@ -356,7 +374,6 @@ impl Node {
             }
             Message::PingReq(req) => {
                 self.handle_incoming_piggyback(&incoming, now);
-                self.add_member_if_not_exists(&incoming, now);
 
                 self.ping_sequence = self.ping_sequence + 1;
                 let ping = ProtocolPing {
@@ -376,16 +393,47 @@ impl Node {
                     },
                 }]
             }
+            Message::Sync => {
+                self.handle_incoming_piggyback(&incoming, now);
+                let piggyback = self.get_sync_piggyback();
+                let outgoing = Outgoing {
+                    to: incoming.from,
+                    envelope: Envelope {
+                        message: Message::SyncAck,
+                        piggyback,
+                    },
+                };
+                vec![outgoing]
+            }
+            Message::SyncAck => {
+                self.handle_incoming_piggyback(&incoming, now);
+                Vec::new()
+            }
         }
     }
 
     // return a random non-dead peer, if any exist
-    fn get_random_peer(&mut self) -> Option<Peer> {
+    fn get_random_non_dead_peer(&mut self) -> Option<Peer> {
         let non_dead_members = self
             .members
             .values()
             .filter(|&m| m.state != MemberState::Dead);
         match non_dead_members.choose(&mut self.rng) {
+            Some(random_member) => Some(random_member.peer),
+            None => {
+                debug!("cannot randomly select peer, none exist");
+                None
+            }
+        }
+    }
+
+    // return a random alive peer, if any exist
+    fn get_random_alive_peer(&mut self) -> Option<Peer> {
+        let alive_members = self
+            .members
+            .values()
+            .filter(|&m| m.state == MemberState::Alive);
+        match alive_members.choose(&mut self.rng) {
             Some(random_member) => Some(random_member.peer),
             None => {
                 debug!("cannot randomly select peer, none exist");
@@ -415,9 +463,20 @@ impl Node {
                         piggyback.push(update.member);
                     }
                 }
-                None => error!("membership update not found"), // This should never happen
+                None => error!("membership update not found. this should never happen"),
             };
         }
+        piggyback
+    }
+
+    fn get_sync_piggyback(&self) -> Vec<Member> {
+        let mut piggyback: Vec<Member> = self.members.clone().into_values().collect();
+        let me = Member {
+            peer: self.advertised_address,
+            state: MemberState::Alive,
+            incarnation: self.incarnation,
+        };
+        piggyback.push(me);
         piggyback
     }
 
@@ -509,21 +568,6 @@ impl Node {
         );
         self.members.insert(member.peer, member);
     }
-
-    fn add_member_if_not_exists(&mut self, incoming: &Incoming, now: Instant) {
-        match self.members.get(&incoming.from) {
-            Some(_) => {}
-            None => {
-                debug!("member added {}", incoming.from);
-                let member = Member {
-                    peer: incoming.from,
-                    state: MemberState::Alive,
-                    incarnation: 0,
-                };
-                self.update_member(member, now);
-            }
-        }
-    }
 }
 
 // Test-only accessor so tests outside this module can inspect the member list.
@@ -541,6 +585,8 @@ impl std::fmt::Display for Message {
             Message::Ping(seq) => write!(f, "Ping({seq})"),
             Message::Ack(seq) => write!(f, "Ack({seq})"),
             Message::PingReq(req) => write!(f, "PingReq({} -> {})", req.seq, req.target),
+            Message::Sync => write!(f, "Sync"),
+            Message::SyncAck => write!(f, "SyncAck"),
         }
     }
 }
