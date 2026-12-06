@@ -645,6 +645,19 @@ impl Node {
     }
 }
 
+/// Protocol parameters for unit tests, matching the sim and daemon configs.
+#[cfg(test)]
+pub(crate) fn test_config() -> SWIMConfig {
+    SWIMConfig {
+        protocol_period: Duration::from_millis(1000),
+        ping_timeout: Duration::from_millis(500),
+        sync_interval: Duration::from_secs(15),
+        piggyback_lambda: 4,
+        suspect_timeout_lambda: 5,
+        probing_subgroup_size: 3,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -661,12 +674,19 @@ mod tests {
 
     /// Node A, whose only peer is node B.
     fn test_node(now: Instant) -> Node {
-        Node::new(NODE_A.address, now, 42, vec![NODE_B])
+        Node::new(NODE_A.address, now, 42, vec![NODE_B], test_config())
     }
 
     /// The peers in a node's member list, in key order.
     fn member_peers(node: &Node) -> Vec<Peer> {
         node.members.keys().copied().collect()
+    }
+
+    /// Only the pings in a batch of outgoing messages.
+    fn pings(resp: Vec<Outgoing>) -> Vec<Outgoing> {
+        resp.into_iter()
+            .filter(|out| matches!(out.envelope.message, Message::Ping(_)))
+            .collect()
     }
 
     #[test]
@@ -677,7 +697,7 @@ mod tests {
         let resp_exp = Vec::new();
         let resp = node.handle_tick(t0 + Duration::from_millis(999));
 
-        assert_eq!(resp, resp_exp);
+        assert_eq!(pings(resp), resp_exp);
     }
 
     #[test]
@@ -694,7 +714,7 @@ mod tests {
         }];
         let resp = node.handle_tick(t0 + Duration::from_millis(1001));
 
-        assert_eq!(resp, resp_exp);
+        assert_eq!(pings(resp), resp_exp);
     }
 
     #[test]
@@ -718,7 +738,7 @@ mod tests {
         };
         let resp = node.handle_message(req, t0);
 
-        assert_eq!(resp, Some(payload_exp));
+        assert_eq!(resp, vec![payload_exp]);
     }
 
     /// Tick the node every 100ms from `from_ms` to `to_ms` after t0, like the driver does.
@@ -771,63 +791,21 @@ mod tests {
     }
 
     #[test]
-    fn add_peer_on_ping() {
-        let t0 = Instant::now();
-        let mut node = test_node(t0);
-
-        let payload = Incoming {
-            from: NODE_C,
-            envelope: Envelope {
-                message: Message::Ping(7),
-                piggyback: Vec::new(),
-            },
-        };
-        let _ = node.handle_message(payload, t0);
-
-        assert_eq!(member_peers(&node), vec![NODE_B, NODE_C]);
-    }
-
-    #[test]
-    fn dont_duplicate_peer_on_ping() {
-        let t0 = Instant::now();
-        let mut node = test_node(t0);
-
-        let payload = Incoming {
-            from: NODE_C,
-            envelope: Envelope {
-                message: Message::Ping(7),
-                piggyback: Vec::new(),
-            },
-        };
-        let _ = node.handle_message(payload, t0);
-
-        let payload = Incoming {
-            from: NODE_C,
-            envelope: Envelope {
-                message: Message::Ping(8),
-                piggyback: Vec::new(),
-            },
-        };
-        let _ = node.handle_message(payload, t0);
-
-        assert_eq!(member_peers(&node), vec![NODE_B, NODE_C]);
-    }
-
-    #[test]
     fn two_nodes_find_each_other() {
         // A knows about B but B should find out about A
         let t0 = Instant::now();
         let mut node_a = test_node(t0);
-        let mut node_b = Node::new(NODE_B.address, t0, 42, Vec::new());
+        let mut node_b = Node::new(NODE_B.address, t0, 42, Vec::new(), test_config());
 
-        // let A ping B
-        let payload = node_a.handle_tick(t0 + Duration::from_millis(1001));
+        // A's first tick syncs its full state, including itself, to B
+        let payload = node_a.handle_tick(t0 + Duration::from_millis(1));
+        let sync = payload
+            .into_iter()
+            .find(|out| out.envelope.message == Message::Sync)
+            .expect("A should send a Sync on its first tick");
         let req = Incoming {
             from: NODE_A,
-            envelope: Envelope {
-                message: payload[0].envelope.message,
-                piggyback: Vec::new(),
-            },
+            envelope: sync.envelope,
         };
 
         let _ = node_b.handle_message(req, t0);
@@ -854,13 +832,13 @@ mod tests {
             },
         };
 
-        let resp_exp = Some(Outgoing {
+        let resp_exp = vec![Outgoing {
             to: NODE_C,
             envelope: Envelope {
                 message: Message::Ping(1),
                 piggyback: Vec::new(),
             },
-        });
+        }];
 
         let resp = node_a.handle_message(req, t0);
 
@@ -901,10 +879,10 @@ mod tests {
         let resp_message_exp = Message::Ack(50);
         let resp = node_a.handle_message(req, t0);
 
-        let (resp_to, resp_message) = match resp {
-            Some(r) => (r.to, r.envelope.message),
-            None => panic!(),
+        let [r] = resp.as_slice() else {
+            panic!("expected exactly one message, got {resp:?}");
         };
+        let (resp_to, resp_message) = (r.to, r.envelope.message);
         assert_eq!(resp_to, resp_to_exp);
         assert_eq!(resp_message, resp_message_exp);
     }
@@ -955,9 +933,20 @@ mod tests {
         let t0 = Instant::now();
         let mut node = test_node(t0);
 
+        // C syncs with A, announcing itself
+        let _ = node.handle_message(
+            incoming(
+                NODE_C,
+                Message::Sync,
+                vec![update(NODE_C, MemberState::Alive)],
+            ),
+            t0,
+        );
+
+        // A passes the news along on its next message
         let resp = node
-            .handle_message(incoming(NODE_C, Message::Ping(7), Vec::new()), t0)
-            .unwrap();
+            .handle_message(incoming(NODE_B, Message::Ping(7), Vec::new()), t0)
+            .remove(0);
 
         assert!(gossip(&resp).contains(&(NODE_C, MemberState::Alive)));
     }
@@ -965,7 +954,7 @@ mod tests {
     #[test]
     fn suspected_member_is_gossiped() {
         let t0 = Instant::now();
-        let mut node = Node::new(NODE_A.address, t0, 42, vec![NODE_B, NODE_C]);
+        let mut node = Node::new(NODE_A.address, t0, 42, vec![NODE_B, NODE_C], test_config());
 
         // probe someone, and never ack
         let first = node.handle_tick(t0 + Duration::from_millis(1001));
@@ -995,7 +984,7 @@ mod tests {
                 ),
                 t0,
             )
-            .unwrap();
+            .remove(0);
 
         assert!(gossip(&resp).contains(&(NODE_C, MemberState::Alive)));
     }
@@ -1020,7 +1009,7 @@ mod tests {
     #[test]
     fn received_failure_marks_member_dead() {
         let t0 = Instant::now();
-        let mut node = Node::new(NODE_A.address, t0, 42, vec![NODE_B, NODE_C]);
+        let mut node = Node::new(NODE_A.address, t0, 42, vec![NODE_B, NODE_C], test_config());
 
         let _ = node.handle_message(
             incoming(
@@ -1076,7 +1065,7 @@ mod tests {
                 ),
                 t0,
             )
-            .unwrap();
+            .remove(0);
 
         let about_c: Vec<_> = gossip(&resp)
             .into_iter()
@@ -1096,7 +1085,7 @@ mod tests {
 
         let resp = node
             .handle_message(incoming(NODE_B, Message::Ping(7), Vec::new()), t0)
-            .unwrap();
+            .remove(0);
 
         assert_eq!(gossip(&resp).len(), 10);
     }
@@ -1113,10 +1102,10 @@ mod tests {
         // two messages of 10 should cover all 15 updates between them
         let first = node
             .handle_message(incoming(NODE_B, Message::Ping(7), Vec::new()), t0)
-            .unwrap();
+            .remove(0);
         let second = node
             .handle_message(incoming(NODE_B, Message::Ping(8), Vec::new()), t0)
-            .unwrap();
+            .remove(0);
 
         let mut sent: Vec<Peer> = gossip(&first)
             .into_iter()
@@ -1140,7 +1129,7 @@ mod tests {
         for seq in 0..50 {
             let resp = node
                 .handle_message(incoming(NODE_B, Message::Ping(seq), Vec::new()), t0)
-                .unwrap();
+                .remove(0);
             if gossip(&resp).contains(&(NODE_C, MemberState::Alive)) {
                 times_sent += 1;
             }
@@ -1148,7 +1137,7 @@ mod tests {
         }
 
         // sent enough to spread, then retired
-        assert!(times_sent >= PIGGYBACK_LAMBDA);
+        assert!(times_sent >= test_config().piggyback_lambda);
         assert!(!gossip(&last.unwrap()).contains(&(NODE_C, MemberState::Alive)));
     }
 
@@ -1169,7 +1158,7 @@ mod tests {
                     ),
                     t0,
                 )
-                .unwrap();
+                .remove(0);
             last = Some(resp);
         }
 
@@ -1181,7 +1170,7 @@ mod tests {
     fn node_ignores_gossip_about_itself() {
         let t0 = Instant::now();
         // A knows its own address and has B as a peer
-        let mut node = Node::new(NODE_A.address, t0, 42, vec![NODE_B]);
+        let mut node = Node::new(NODE_A.address, t0, 42, vec![NODE_B], test_config());
 
         // B gossips the news that A joined, back to A
         let _ = node.handle_message(

@@ -98,7 +98,7 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::node::{Node, Peer};
+    use crate::node::{Node, Peer, test_config};
 
     #[tokio::test]
     async fn nodes_discover_ping_and_ack() {
@@ -110,8 +110,14 @@ mod tests {
 
         // A knows B; B knows nobody and should learn A from A's ping.
         let t0 = Instant::now();
-        let node_a = Node::new(addr_a, t0, 42, vec![Peer { address: addr_b }]);
-        let node_b = Node::new(addr_b, t0, 42, Vec::new());
+        let node_a = Node::new(
+            addr_a,
+            t0,
+            42,
+            vec![Peer { address: addr_b }],
+            test_config(),
+        );
+        let node_b = Node::new(addr_b, t0, 42, Vec::new(), test_config());
 
         let token = CancellationToken::new();
         let handle_a = tokio::spawn(run(node_a, socket_a, token.clone()));

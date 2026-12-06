@@ -1,6 +1,6 @@
 use std::env;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
 
@@ -40,7 +40,15 @@ async fn main() -> std::io::Result<()> {
         };
         peers.push(peer);
     }
-    let node = node::Node::new(advertised_address, t0, 42, peers);
+    let swim_config = node::SWIMConfig {
+        protocol_period: Duration::from_millis(1000),
+        ping_timeout: Duration::from_millis(500),
+        sync_interval: Duration::from_secs(15),
+        piggyback_lambda: 4,
+        suspect_timeout_lambda: 5,
+        probing_subgroup_size: 3,
+    };
+    let node = node::Node::new(advertised_address, t0, 42, peers, swim_config);
 
     let addr = format!("0.0.0.0:{port}");
     let socket = UdpSocket::bind(addr).await?;
