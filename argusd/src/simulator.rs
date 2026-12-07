@@ -369,6 +369,9 @@ impl Sim {
     }
 
     fn report(&mut self) -> SimReport {
+        for violation in &self.violations {
+            log_violation(violation);
+        }
         SimReport {
             seed: self.sim_config.rng_seed,
             violations: std::mem::take(&mut self.violations),
@@ -477,6 +480,32 @@ fn log_node_state(node: &Node) {
         members = %join(node.members().values()),
         buffer = %join(node.update_buffer().values()),
     );
+}
+
+/// Record a violation in the trace, so a failed run's trace says why it failed.
+fn log_violation(violation: &Violation) {
+    let t_ms = violation.at_ms as u64;
+    let node = match violation.node {
+        Some(peer) => peer.to_string(),
+        None => "cluster".to_string(),
+    };
+    match &violation.kind {
+        ViolationKind::Divergence { expected, actual } => {
+            error!(
+                target: targets::SIM_VIOLATION,
+                t_ms,
+                node,
+                kind = "divergence",
+                expected = %join_states(expected),
+                actual = %join_states(actual),
+            );
+        }
+    }
+}
+
+/// A member-state map as `address state, ...`.
+fn join_states(states: &BTreeMap<Peer, MemberState>) -> String {
+    join(states.iter().map(|(peer, state)| format!("{peer} {state}")))
 }
 
 /// Join anything displayable into one comma-separated string.

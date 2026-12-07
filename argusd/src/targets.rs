@@ -45,3 +45,9 @@ pub const SIM_FAULT: &str = "sim::fault";
 /// (each as `address state #incarnation`), `buffer` (each update as
 /// `address state #incarnation sent:<times piggybacked>`).
 pub const NODE_STATE: &str = "sim::state";
+
+/// A broken rule, logged once per violation when the run ends (at error level, so it also
+/// shows on the console by default). Fields: `t_ms`, `node` (an address, or "cluster"),
+/// `kind`, and the kind's own data. For `divergence`: `expected` and `actual`, each as
+/// `address state, ...`.
+pub const SIM_VIOLATION: &str = "sim::violation";
