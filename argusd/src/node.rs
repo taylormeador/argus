@@ -1,3 +1,4 @@
+use crate::targets;
 use rand::RngExt;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -509,6 +510,13 @@ impl Node {
                     continue;
                 }
                 self.incarnation = update.incarnation + 1;
+                debug!(
+                    target: targets::MEMBER_TRANSITION,
+                    peer = %update.peer,
+                    from = %format!("{} #{}", update.state, update.incarnation),
+                    to = %format!("{} #{}", MemberState::Alive, self.incarnation),
+                    refute = true,
+                );
                 self.membership_updates.insert(
                     update.peer,
                     UpdateBufferEntry {
@@ -560,6 +568,15 @@ impl Node {
 
     /// Helper function which makes updates to the member list, change buffer, and suspect timer.
     fn update_member(&mut self, member: Member, now: Instant) {
+        let previous = self.members.get(&member.peer).copied();
+        if previous.map(|p| (p.state, p.incarnation)) != Some((member.state, member.incarnation)) {
+            debug!(
+                target: targets::MEMBER_TRANSITION,
+                peer = %member.peer,
+                from = %previous.map_or("new".to_string(), |p| format!("{} #{}", p.state, p.incarnation)),
+                to = %format!("{} #{}", member.state, member.incarnation),
+            );
+        }
         if member.state == MemberState::Alive || member.state == MemberState::Dead {
             // clear any `suspect` timer since the node is not `suspect`
             self.suspect_instants.remove(&member.peer);

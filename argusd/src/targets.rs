@@ -51,3 +51,10 @@ pub const NODE_STATE: &str = "sim::state";
 /// `kind`, and the kind's own data. For `divergence`: `expected` and `actual`, each as
 /// `address state, ...`.
 pub const SIM_VIOLATION: &str = "sim::violation";
+
+/// A node's view of a member changing, logged by the core (so in the sim it carries the
+/// observing node in its span). Fields: `peer`, `from` (`state #incarnation`, or "new" for a
+/// member the node hadn't heard of), `to`. When a node refutes a suspect or dead update
+/// about itself, it logs this with `peer` set to itself, `from` set to the update it heard,
+/// `to` set to its new alive incarnation, and `refute = true`.
+pub const MEMBER_TRANSITION: &str = "node::transition";
