@@ -45,3 +45,9 @@ final trace:
 beliefs trace at:
     @echo "# [node, own incarnation, members]  as of t_ms={{at}}" >&2
     @jq -s -c --argjson at {{at}} 'map(select(.target == "sim::state" and .span.t_ms <= $at)) | group_by(.span.node) | map(last) | .[] | [.span.node, .fields.incarnation, .fields.members]' {{trace}}
+
+# Open viz.html in a browser on your workstation and drag the trace (.jsonl or .jsonl.gz) onto it.
+# Print the scp command to run on your workstation to fetch the viewer and a trace
+viz trace:
+    @test -f "{{trace}}" || { echo "no such trace: {{trace}}" >&2; exit 1; }
+    @echo "scp {{env_var('USER')}}@$(hostname):{{justfile_directory()}}/tools/viz.html {{env_var('USER')}}@$(hostname):$(realpath {{trace}}) ."
