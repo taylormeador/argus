@@ -436,7 +436,7 @@ impl Node {
         // loop through all updates checking if they need pruning, only adding up to `num_updates` to the return value.
         let num_updates = std::cmp::min(update_buffer.len(), 10); // TODO what is the upper bound for piggybacks?
         let mut piggyback = Vec::new();
-        let piggyback_limit = self.config.piggyback_lambda * ((self.members.len() + 1).ilog2());
+        let piggyback_limit = self.config.piggyback_lambda * ((self.members.len() + 2).ilog2());
         for update in update_buffer {
             match self.membership_updates.get_mut(&update.member.peer) {
                 Some(membership_update) => {
