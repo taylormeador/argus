@@ -20,8 +20,9 @@ use std::net::SocketAddr;
 use std::time::Instant;
 use tracing::{debug, error, info};
 
+// TODO maybe have a Ping and RelayPing struct?
 #[derive(Copy, Clone, Debug)]
-struct ProtocolPing {
+struct Ping {
     peer: Peer,
     ping_sequence: u64,             // this node's ping_sequence
     req: Option<Peer>,              // If no peer requested the ping, it was us
@@ -36,7 +37,8 @@ pub struct Node {
     protocol_start: Instant,
     is_protocol_indirect_probe_started: bool,
     ping_sequence: u64, // incremented each time a ping is sent, direct or on behalf of another peer
-    protocol_pings: Vec<ProtocolPing>, // the pings + ping-reqs we sent this period
+    probe: Option<Ping>, // The ping we sent to the protocol peer this period
+    relayed_pings: Vec<Ping>, // the pings we sent on behalf of other nodes this period
     members: BTreeMap<Peer, Member>,
     membership_updates: BTreeMap<Peer, UpdateBufferEntry>, // buffer of recent updates to membership list
     suspect_instants: BTreeMap<Peer, Instant>, // keeps track of when we marked a Peer as suspect
@@ -75,7 +77,8 @@ impl Node {
             protocol_start: now,
             is_protocol_indirect_probe_started: false,
             ping_sequence: 0,
-            protocol_pings: Vec::new(),
+            probe: None,
+            relayed_pings: Vec::new(),
             members: members,
             membership_updates: BTreeMap::new(),
             suspect_instants: BTreeMap::new(),
@@ -107,15 +110,10 @@ impl Node {
         member_states
     }
 
-    fn start_protocol(
-        &mut self,
-        protocol_ping: Option<ProtocolPing>,
-        now: Instant,
-    ) -> Vec<Outgoing> {
+    fn start_protocol(&mut self, now: Instant) -> Vec<Outgoing> {
         let mut outgoing_messages = Vec::new();
         // We need to handle the old protocol ping, if it exists.
-        // The first ping is always our direct probe
-        if let Some(ping) = protocol_ping {
+        if let Some(ping) = self.probe {
             if !ping.ack {
                 match self.members.get(&ping.peer) {
                     Some(member) => {
@@ -144,19 +142,19 @@ impl Node {
         // Start new protocol
         self.protocol_start = self.protocol_start + self.config.protocol_period; // TODO what if we are really slow/behind?
         self.ping_sequence = self.ping_sequence + 1;
-        self.protocol_pings = Vec::new();
+        self.relayed_pings = Vec::new();
         self.is_protocol_indirect_probe_started = false;
 
         // Ping a random peer, if one exists
         if let Some(random_peer) = self.get_random_non_dead_peer() {
-            let random_ping = ProtocolPing {
+            let random_ping = Ping {
                 peer: random_peer,
                 ping_sequence: self.ping_sequence,
                 req: None,
                 req_ping_sequence: None,
                 ack: false,
             };
-            self.protocol_pings.push(random_ping);
+            self.probe = Some(random_ping);
 
             let payload = Outgoing {
                 to: random_peer,
@@ -171,7 +169,7 @@ impl Node {
     }
 
     /// Given a target, build a collection of peers to send PingReq messages to.
-    fn get_ping_reqs(&mut self, probe: ProtocolPing) -> Vec<Outgoing> {
+    fn get_ping_reqs(&mut self, probe: Ping) -> Vec<Outgoing> {
         let mut outgoing_messages = Vec::new();
         self.is_protocol_indirect_probe_started = true;
 
@@ -214,7 +212,6 @@ impl Node {
             if (now - *time_suspected) > timeout_duration {
                 // This Member has been suspected for longer than the timeout, mark it `dead`
                 if let Some(member) = self.members.get(suspect) {
-                    // TODO add info log here
                     info!("member dead: {}", member.peer.address);
                     let updated_member = Member {
                         peer: member.peer,
@@ -235,15 +232,14 @@ impl Node {
     pub fn handle_tick(&mut self, now: Instant) -> Vec<Outgoing> {
         let elapsed = now - self.protocol_start;
         let mut outgoing_messages = Vec::new();
-        let first_ping = self.protocol_pings.first().copied();
 
-        if let Some(ping) = first_ping {
+        if let Some(ping) = self.probe {
             if !ping.ack
                 && elapsed > self.config.ping_timeout
                 && !self.is_protocol_indirect_probe_started
             {
                 debug!("ping timed out for {:?}", ping.peer);
-                outgoing_messages.extend(self.get_ping_reqs(ping))
+                outgoing_messages.extend(self.get_ping_reqs(ping));
             }
         }
 
@@ -252,7 +248,7 @@ impl Node {
         // start_protocol() needs to be called after the above helpers because it can alter first_ping and then the other cases will have stale data
         if elapsed > self.config.protocol_period {
             debug!("protocol_period ended");
-            outgoing_messages.extend(self.start_protocol(first_ping, now))
+            outgoing_messages.extend(self.start_protocol(now));
         }
 
         // Build sync message and send to a random alive peer and a random dead peer
@@ -309,10 +305,19 @@ impl Node {
                 // We need to find the ProtocolPing info associated with this sequence since we have a unique sequence for every ping we have sent.
                 // If it was a direct probe, we update our state.
                 // If it was indirect, we forward the Ack to the requestor.
-                for ping in &mut self.protocol_pings {
+
+                // Check the common case first. See if the ack is from our protocol peer.
+                if let Some(probe) = &mut self.probe {
+                    if probe.ping_sequence == seq {
+                        probe.ack = true;
+                        return Vec::new();
+                    }
+                }
+
+                for ping in &mut self.relayed_pings {
                     if ping.ping_sequence == seq {
                         // This is a valid Ack
-                        // Figure out if this was direct or indirect
+                        // If we get here, ping.req should always be Some() since this is only relayed pings
                         if let Some(requestor) = ping.req {
                             // This ping was requested by a peer, forward it to them
                             // ping.req_ping_sequence should never be None here since we always store the requestor and their sequence in the ping
@@ -325,10 +330,12 @@ impl Node {
                                     },
                                 };
                                 return vec![payload];
+                            } else {
+                                error!("no requestor ping sequence");
                             }
                         } else {
-                            // This ping was sent by us, update our internal state
-                            ping.ack = true;
+                            // This should never happen
+                            error!("no requestor for relayed ping");
                         }
                     }
                 }
@@ -338,14 +345,14 @@ impl Node {
                 self.handle_incoming_piggyback(&incoming, now);
 
                 self.ping_sequence = self.ping_sequence + 1;
-                let ping = ProtocolPing {
+                let ping = Ping {
                     peer: req.target,
                     ping_sequence: self.ping_sequence,
                     req: Some(incoming.from),
                     req_ping_sequence: Some(req.seq),
                     ack: false,
                 };
-                self.protocol_pings.push(ping);
+                self.relayed_pings.push(ping);
 
                 vec![Outgoing {
                     to: req.target,

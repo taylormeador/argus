@@ -10,7 +10,7 @@ use tracing_subscriber::prelude::*;
 fn main() {
     fs::create_dir_all("runs").expect("could not create runs/ directory");
 
-    for i in 0..10 {
+    for i in 0..100 {
         let rng_seed = i * 42;
         let num_chaos_periods = 25;
         let num_quiet_periods = 25;
