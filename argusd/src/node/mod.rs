@@ -255,15 +255,27 @@ impl Node {
             outgoing_messages.extend(self.start_protocol(first_ping, now))
         }
 
-        // Build sync message and send to a random alive peer
+        // Build sync message and send to a random alive peer and a random dead peer
         let sync_due = self
             .last_sync
             .is_none_or(|ts| now - ts > self.config.sync_interval);
         if sync_due {
+            let piggyback = self.get_sync_piggyback();
             if let Some(alive_peer) = self.get_random_alive_peer() {
-                let piggyback = self.get_sync_piggyback();
                 let outgoing = Outgoing {
                     to: alive_peer,
+                    envelope: Envelope {
+                        message: Message::Sync,
+                        piggyback: piggyback.clone(),
+                    },
+                };
+                self.last_sync = Some(now);
+                outgoing_messages.push(outgoing);
+            }
+
+            if let Some(dead_peer) = self.get_random_dead_peer() {
+                let outgoing = Outgoing {
+                    to: dead_peer,
                     envelope: Envelope {
                         message: Message::Sync,
                         piggyback,
@@ -384,6 +396,21 @@ impl Node {
             .values()
             .filter(|&m| m.state == MemberState::Alive);
         match alive_members.choose(&mut self.rng) {
+            Some(random_member) => Some(random_member.peer),
+            None => {
+                debug!("cannot randomly select peer, none exist");
+                None
+            }
+        }
+    }
+
+    // return a random dead peer, if any exist
+    fn get_random_dead_peer(&mut self) -> Option<Peer> {
+        let dead_members = self
+            .members
+            .values()
+            .filter(|&m| m.state == MemberState::Dead);
+        match dead_members.choose(&mut self.rng) {
             Some(random_member) => Some(random_member.peer),
             None => {
                 debug!("cannot randomly select peer, none exist");
