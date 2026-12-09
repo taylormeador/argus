@@ -28,15 +28,15 @@ transitions trace peer="":
 
 # Messages to or from a node, optionally between two times. Every message appears once, with its outcome
 messages trace node from="0" to="999999999":
-    @echo "# [t_ms, from, to, message [gossip...], status, reason]  (dropped at send: t_ms is the send time; otherwise the delivery time)" >&2
-    @jq -c --arg node "{{node}}" --argjson from {{from}} --argjson to {{to}} 'select((.target == "sim::message" or .target == "sim::deliver") and (.fields.from == $node or .fields.to == $node) and .span.t_ms >= $from and .span.t_ms <= $to) | [.span.t_ms, .fields.from, .fields.to, .fields.msg, .fields.status, .fields.reason]' {{trace}}
+    @echo "# [t_ms, from, to, message [gossip...], status, reason, buffered_since]  (status: delivered, dropped, or buffered at a paused node; dropped at send: t_ms is the send time)" >&2
+    @jq -c --arg node "{{node}}" --argjson from {{from}} --argjson to {{to}} 'select((.target == "sim::message" or .target == "sim::deliver") and (.fields.from == $node or .fields.to == $node) and .span.t_ms >= $from and .span.t_ms <= $to) | [.span.t_ms, .fields.from, .fields.to, .fields.msg, .fields.status, .fields.reason, .fields.buffered_since]' {{trace}}
 
 alias deliveries := messages
 
 # One node's run in order: its faults, the messages it sent and received, and the changes it saw
 timeline trace node:
-    @echo "# [t_ms, \"fault\", fault] | [t_ms, \"message\", from, to, message, status, reason] | [t_ms, \"transition\", peer, from, to]" >&2
-    @jq -c --arg node "{{node}}" 'select((.target == "sim::fault" and .fields.node == $node) or ((.target == "sim::message" or .target == "sim::deliver") and (.fields.from == $node or .fields.to == $node)) or (.target == "node::transition" and .span.node == $node)) | if .target == "sim::fault" then [.fields.t_ms, "fault", .fields.fault] elif .target == "node::transition" then [.span.t_ms, "transition", .fields.peer, .fields.from, .fields.to] else [.span.t_ms, "message", .fields.from, .fields.to, .fields.msg, .fields.status, .fields.reason] end' {{trace}}
+    @echo "# [t_ms, \"fault\", fault] | [t_ms, \"message\", from, to, message, status, reason, buffered_since] | [t_ms, \"transition\", peer, from, to]" >&2
+    @jq -c --arg node "{{node}}" 'select((.target == "sim::fault" and .fields.node == $node) or ((.target == "sim::message" or .target == "sim::deliver") and (.fields.from == $node or .fields.to == $node)) or (.target == "node::transition" and .span.node == $node)) | if .target == "sim::fault" then [.fields.t_ms, "fault", .fields.fault] elif .target == "node::transition" then [.span.t_ms, "transition", .fields.peer, .fields.from, .fields.to] else [.span.t_ms, "message", .fields.from, .fields.to, .fields.msg, .fields.status, .fields.reason, .fields.buffered_since] end' {{trace}}
 
 # Each node's last state snapshot: [node, incarnation, members]
 final trace:

@@ -14,6 +14,7 @@
     --accent: #2f63d0; --req: #7a4cc2; --sync: #0f8a8a;
     --hl: #fff2a8;
     --offline: #7a4cc2; --offline-bg: #efe8fa;
+    --paused: #2b78a8; --paused-bg: #e1eef7;
   }
   @media (prefers-color-scheme: dark) {
     :root {
@@ -25,6 +26,7 @@
       --accent: #6e98ff; --req: #a884f0; --sync: #3cc4c4;
       --hl: #4a421c;
       --offline: #a884f0; --offline-bg: #2a2140;
+      --paused: #6fb4e0; --paused-bg: #172a38;
     }
   }
   * { box-sizing: border-box; }
@@ -73,6 +75,7 @@
   .badge.up { background: var(--alive-bg); color: var(--alive); }
   .badge.down { background: var(--down-bg); color: var(--down); }
   .badge.offline { background: var(--offline-bg); color: var(--offline); }
+  .badge.paused { background: var(--paused-bg); color: var(--paused); }
   .chip { display: inline-block; font-size: 11px; padding: 0 5px; margin: 1px 2px 1px 0; border-radius: 4px; white-space: nowrap; }
   td.buffer { font-size: 11px; }
 
@@ -81,6 +84,7 @@
   #net .node-ring.up { stroke: var(--alive); }
   #net .node-ring.down { stroke: var(--down); stroke-dasharray: 4 3; }
   #net .node-ring.offline { stroke: var(--offline); stroke-dasharray: 2 3; }
+  #net .node-ring.paused { stroke: var(--paused); stroke-dasharray: 8 3; }
   #net text { fill: var(--fg); font-size: 13px; text-anchor: middle; dominant-baseline: middle; }
   #net text.sub { fill: var(--muted); font-size: 10px; }
   #net path.msg { fill: none; stroke-width: 2; }
@@ -89,7 +93,9 @@
   .k-req { stroke: var(--req); fill: var(--req); }
   .k-sync { stroke: var(--sync); fill: var(--sync); }
   .k-drop { stroke: var(--dead); fill: var(--dead); }
+  .k-buffer { stroke: var(--paused); fill: var(--paused); }
   #net path.k-drop { stroke-dasharray: 5 4; }
+  #net path.k-buffer { stroke-dasharray: 2 3; }
   #net text.msg-label.k-ping, #net text.msg-label.k-req, #net text.msg-label.k-sync, #net text.msg-label.k-drop { stroke: var(--panel); }
 
   #log { max-height: 460px; overflow-y: auto; font-size: 12px; }
@@ -104,11 +110,12 @@
   #messages { max-height: 300px; overflow-y: auto; }
   #messages td { font-size: 12px; }
   #messages tr.dropped td { color: var(--muted); text-decoration: line-through; }
+  #messages tr.buffered td { color: var(--paused); }
   #messages tr.now td { background: var(--hl); }
   .legend { display: flex; gap: 10px; flex-wrap: wrap; color: var(--muted); font-size: 11px; margin-top: 6px; }
   .legend span::before { content: ""; display: inline-block; width: 14px; height: 3px; margin-right: 4px; vertical-align: middle; background: currentColor; }
   .legend .l-ping { color: var(--accent); } .legend .l-req { color: var(--req); }
-  .legend .l-sync { color: var(--sync); } .legend .l-drop { color: var(--dead); }
+  .legend .l-sync { color: var(--sync); } .legend .l-drop { color: var(--dead); } .legend .l-buffer { color: var(--paused); }
   #drop-overlay { position: fixed; inset: 0; background: rgba(47, 99, 208, .12); border: 3px dashed var(--accent);
                   display: none; align-items: center; justify-content: center; font-size: 20px; pointer-events: none; }
   body.dragging #drop-overlay { display: flex; }
@@ -155,7 +162,7 @@
         </select>
       </label>
     </div>
-    <div class="hint">Lanes: one per node, hatched grey while crashed and purple while offline (running, but no network). Ticks are that node's belief changes, colored by the new state; ◆ is a refute; red lines are violations. Click or drag to seek.</div>
+    <div class="hint">Lanes: one per node, hatched grey while crashed, blue while paused (frozen, messages buffered), and purple while offline (running, but no network). Ticks are that node's belief changes, colored by the new state; ◆ is a refute; red lines are violations. Click or drag to seek.</div>
   </section>
 
   <section>
@@ -169,7 +176,7 @@
     <svg id="net" viewBox="0 0 420 380"></svg>
     <div class="legend">
       <span class="l-ping">Ping / Ack</span><span class="l-req">PingReq</span>
-      <span class="l-sync">Sync / SyncAck</span><span class="l-drop">dropped</span>
+      <span class="l-sync">Sync / SyncAck</span><span class="l-drop">dropped</span><span class="l-buffer">buffered (paused)</span>
     </div>
   </section>
 
@@ -326,7 +333,11 @@ function parse(text) {
       case "sim::message": {
         // One event per message: status "delivered" or "dropped", with a reason for drops.
         // Drops at send time ("sender offline", "sim ended") are logged at the send time.
-        const d = { t: tm, from: f.from, to: f.to, msg: f.msg, dropped: f.status === "dropped", reason: f.reason || "", ...parseMsg(f.msg) };
+        const d = {
+          t: tm, from: f.from, to: f.to, msg: f.msg,
+          dropped: f.status === "dropped", buffered: f.status === "buffered",
+          reason: f.reason || "", bufferedSince: f.buffered_since, ...parseMsg(f.msg),
+        };
         t.deliveries.push(d);
         nodes.add(f.from); nodes.add(f.to);
         times.add(tm);
@@ -409,23 +420,26 @@ function lastFault(node, t) {
 // Fault strings are "<layer> <dir>": "node down" / "node up" (crash, then reboot as a fresh node)
 // and "network down" / "network up" (offline: still running, but nothing in or out).
 // Older traces (investigations 001 and 002) logged crashes as plain "down" / "up".
+// "node pause" / "node resume" freeze the node with its memory intact; messages to it are buffered.
+// `start` is true for the fault's first event; `status` is what the node is while the fault lasts.
 function faultInfo(fault) {
   const f = { down: "node down", up: "node up" }[fault] || fault;
   const [layer, dir] = f.split(" ");
-  return { layer, dir };
+  const start = dir === "down" || dir === "pause";
+  const status = layer === "network" ? "offline" : (dir === "pause" || dir === "resume") ? "paused" : "crashed";
+  return { layer, dir, start, status };
 }
 
-// "up", "crashed", or "offline" as of t.
+// "up", "crashed", "paused", or "offline" as of t.
 function statusAt(node, t) {
   const f = lastFault(node, t);
   if (!f) return "up";
-  const { layer, dir } = faultInfo(f.fault);
-  if (dir === "up") return "up";
-  return layer === "network" ? "offline" : "crashed";
+  const info = faultInfo(f.fault);
+  return info.start ? info.status : "up";
 }
 
 // A node's state as of t, or null if it is crashed or hasn't logged since rebooting.
-// An offline node keeps running, so its state is still shown.
+// Offline and paused nodes keep their memory, so their state is still shown (frozen, while paused).
 function stateAt(node, t) {
   if (statusAt(node, t) === "crashed") return null;
   const ss = T.states[node] || [];
@@ -487,13 +501,13 @@ function renderLanes() {
     // up background, then down segments
     g.fillStyle = css("--alive-bg");
     g.fillRect(LANE_LEFT, y, w - LANE_LEFT - LANE_RIGHT, LANE_H);
-    let open = null; // { t, layer } of the fault in progress
+    let open = null; // { t, status } of the fault in progress
     for (const f of T.faultsBy[n]) {
-      const { layer, dir } = faultInfo(f.fault);
-      if (dir === "down" && open === null) open = { t: f.t, layer };
-      if (dir === "up" && open !== null) { drawDown(g, open.t, f.t, y, w, open.layer); open = null; }
+      const info = faultInfo(f.fault);
+      if (info.start && open === null) open = { t: f.t, status: info.status };
+      if (!info.start && open !== null) { drawDown(g, open.t, f.t, y, w, open.status); open = null; }
     }
-    if (open !== null) drawDown(g, open.t, T.end, y, w, open.layer);
+    if (open !== null) drawDown(g, open.t, T.end, y, w, open.status);
     // belief changes made by this node
     for (const tr of T.transitions) {
       if (tr.observer !== n) continue;
@@ -535,12 +549,12 @@ function renderLanes() {
   g.beginPath(); g.moveTo(cx, 0); g.lineTo(cx, h - AXIS_H + 2); g.stroke();
 }
 
-function drawDown(g, from, to, y, w, layer) {
+function drawDown(g, from, to, y, w, status) {
   const x0 = laneX(from, w), x1 = laneX(to, w);
-  const offline = layer === "network";
-  g.fillStyle = css(offline ? "--offline-bg" : "--down-bg");
+  const color = { offline: "--offline", paused: "--paused" }[status] || "--down";
+  g.fillStyle = css(`${color}-bg`);
   g.fillRect(x0, y, x1 - x0, LANE_H);
-  g.strokeStyle = css(offline ? "--offline" : "--down"); g.lineWidth = 1;
+  g.strokeStyle = css(color); g.lineWidth = 1;
   g.save(); g.beginPath(); g.rect(x0, y, x1 - x0, LANE_H); g.clip();
   for (let x = x0 - LANE_H; x < x1; x += 6) { g.beginPath(); g.moveTo(x, y + LANE_H); g.lineTo(x + LANE_H, y); g.stroke(); }
   g.restore();
@@ -593,6 +607,7 @@ function renderMatrix(t) {
 
 function kindClass(d) {
   if (d.dropped) return "k-drop";
+  if (d.buffered) return "k-buffer";
   if (d.kind === "PingReq") return "k-req";
   if (d.kind === "Sync" || d.kind === "SyncAck") return "k-sync";
   return "k-ping";
@@ -612,7 +627,7 @@ function renderNet(t) {
   const msgs = T.deliveries.filter((d) => d.t <= t && d.t > t - win && (!fNode || d.from === fNode || d.to === fNode));
 
   let svg = `<defs>`;
-  for (const k of ["k-ping", "k-req", "k-sync", "k-drop"]) {
+  for (const k of ["k-ping", "k-req", "k-sync", "k-drop", "k-buffer"]) {
     svg += `<marker id="arrow-${k}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">` +
       `<path d="M0,0 L10,5 L0,10 z" class="${k}"/></marker>`;
   }
@@ -634,7 +649,7 @@ function renderNet(t) {
     const op = Math.max(0.15, 1 - (age / win) * 0.85);
     const cls = kindClass(d);
     const label = d.head + (d.gossip.length ? ` +${d.gossip.length}` : "");
-    const title = `${d.t} ms  ${d.from} → ${d.to}\n${d.msg}${d.dropped ? `\n(dropped: ${d.reason})` : ""}`;
+    const title = `${d.t} ms  ${d.from} → ${d.to}\n${d.msg}${d.dropped ? `\n(dropped: ${d.reason})` : ""}${d.buffered ? "\n(buffered: target paused)" : ""}${d.bufferedSince !== undefined ? `\n(buffered since ${d.bufferedSince} ms)` : ""}`;
     svg += `<g opacity="${op.toFixed(2)}"><title>${esc(title)}</title>` +
       `<path class="msg ${cls}" d="M${sx},${sy} Q${mx},${my} ${ex},${ey}" marker-end="url(#arrow-${cls})"/>`;
     if (age < win / 2 || msgs.length <= 8) {
@@ -648,7 +663,7 @@ function renderNet(t) {
     const status = statusAt(node, t);
     const s = stateAt(node, t);
     const ring = status === "crashed" ? "down" : status;
-    const sub = status === "crashed" ? "crashed" : `${status === "offline" ? "offline · " : ""}${s ? `inc ${s.inc}` : "booting"}`;
+    const sub = status === "crashed" ? "crashed" : `${status === "up" ? "" : `${status} · `}${s ? `inc ${s.inc}` : "booting"}`;
     const dim = fNode && fNode !== node ? ` opacity="0.35"` : "";
     svg += `<g${dim}><title>${esc(node)}</title>` +
       `<circle class="node-ring ${ring}" cx="${p.x}" cy="${p.y}" r="${NR}"/>` +
@@ -661,10 +676,15 @@ function renderNet(t) {
 function logText(e) {
   const L = T.label;
   if (e.kind === "fault") {
-    const { layer, dir } = faultInfo(e.x.fault);
-    const what = layer === "network"
-      ? (dir === "down" ? "goes offline (still running, no network)" : "comes back online (state kept)")
-      : (dir === "down" ? "crashes" : "reboots (fresh node)");
+    const { dir } = faultInfo(e.x.fault);
+    const what = {
+      "network down": "goes offline (still running, no network)",
+      "network up": "comes back online (state kept)",
+      pause: "pauses (frozen, messages buffered)",
+      resume: "resumes (state kept, buffered messages delivered)",
+      down: "crashes",
+      up: "reboots (fresh node)",
+    }[faultInfo(e.x.fault).layer === "network" ? `network ${dir}` : dir] || esc(e.x.fault);
     return `<span class="kind-fault">${esc(L(e.x.node))} ${what}</span>`;
   }
   if (e.kind === "violation") return `<span class="kind-violation">violation at ${esc(L(e.x.node))}: ${esc(e.x.kind)}</span>`;
@@ -707,11 +727,11 @@ function renderMessages(t) {
   const L = T.label;
   $("messages-hint").textContent = `(${msgs.length} in (${t - win}, ${t}] ms, newest first)`;
   $("messages").querySelector("tbody").innerHTML = msgs.map((d) =>
-    `<tr class="${d.dropped ? "dropped" : ""}${d.t === t ? " now" : ""}">` +
+    `<tr class="${d.dropped ? "dropped" : d.buffered ? "buffered" : ""}${d.t === t ? " now" : ""}">` +
     `<td class="mono">${d.t}</td><td class="mono">${esc(L(d.from))} → ${esc(L(d.to))}</td>` +
     `<td class="mono">${esc(d.head)}</td>` +
     `<td>${d.gossip.map((g) => `<span class="chip s-${g.state}">${esc(L(g.peer))} ${g.state} #${g.inc}</span>`).join("")}</td>` +
-    `<td>${d.dropped ? `dropped: ${esc(d.reason)}` : ""}</td></tr>`).join("") ||
+    `<td>${d.dropped ? `dropped: ${esc(d.reason)}` : d.buffered ? "buffered (target paused)" : d.bufferedSince !== undefined ? `delivered after buffering since ${d.bufferedSince}` : ""}</td></tr>`).join("") ||
     `<tr><td colspan="5" class="hint">No messages in this window.</td></tr>`;
 }
 
@@ -780,9 +800,10 @@ function openTrace(text, name) {
   nf.innerHTML = `<option value="">all nodes</option>` + T.nodes.map((n) => `<option value="${esc(n)}">${esc(T.label(n))}</option>`).join("");
 
   const dropped = T.deliveries.filter((d) => d.dropped).length;
+  const buffered = T.deliveries.filter((d) => d.buffered).length;
   $("summary").textContent =
     `${name.split("/").pop()} · seed ${T.seed ?? "?"} · ${T.nodes.length} nodes · ${(T.end / 1000).toFixed(1)} s · ` +
-    `${T.deliveries.length} messages (${dropped} dropped) · ${T.transitions.length} belief changes`;
+    `${T.deliveries.length - buffered} messages (${dropped} dropped, ${buffered} buffered) · ${T.transitions.length} belief changes`;
   const v = $("verdict");
   v.textContent = T.violations.length ? `FAILED (${T.violations.length} violations)` : "passed";
   v.className = `verdict ${T.violations.length ? "fail" : "pass"}`;

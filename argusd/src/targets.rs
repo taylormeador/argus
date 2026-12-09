@@ -29,16 +29,22 @@
 pub const SIM_RUN: &str = "sim::run";
 
 /// The fault plan, logged once at construction, one event per scheduled fault.
-/// Fields: `t_ms`, `node`, `fault` ("node down", "node up", "network down" or "network up").
+/// Fields: `t_ms`, `node`, `fault`: "node down" / "node up" (crash, then reboot as a fresh
+/// node), "node pause" / "node resume" (frozen with memory intact; arriving messages are
+/// buffered), or "network down" / "network up" (still running, no network).
 pub const SIM_PLAN: &str = "sim::plan";
 
-/// A message's outcome, logged exactly once per message at the moment it is decided:
+/// A message's outcome, logged once at the moment it is decided:
 /// - at send time, in a `send` span for the sender, if it never leaves the sender;
 /// - otherwise at delivery time, in a `deliver` span for the receiver.
 ///
-/// Fields: `from`, `to`, `msg` (the message plus any piggybacked gossip), `status`
-/// ("delivered" or "dropped"), and for drops a `reason`: "sender <state>" or "sim ended" at
-/// send time, "target <state>" or "no route" at delivery time.
+/// Fields: `from`, `to`, `msg` (the message plus any piggybacked gossip), and `status`:
+/// - "delivered". If it had been buffered at a paused node, `buffered_since` is the sim ms it
+///   arrived, and this event is logged when the node resumes.
+/// - "dropped", with a `reason`: "sender <state>" or "sim ended" at send time, "node <state>"
+///   or "no route" at delivery time.
+/// - "buffered": it arrived at a paused node and is held until the node resumes. Not a final
+///   outcome; the same message is logged again, as "delivered", at resume.
 ///
 /// Traces from before this target existed log `sim::deliver` instead: one event per arrival,
 /// then a second one with `status = "not delivered"` if it was dropped.
