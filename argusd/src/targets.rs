@@ -7,7 +7,7 @@
 //!
 //! **Two outputs** (set up in the `argus-sim` binary):
 //! - **Console:** compact and quiet by default. Turn things on with `RUST_LOG`, e.g.
-//!   `RUST_LOG=info,sim::deliver=debug`. Filters match by prefix, so `sim=debug` enables
+//!   `RUST_LOG=info,sim::message=debug`. Filters match by prefix, so `sim=debug` enables
 //!   every `sim::*` target.
 //! - **JSON trace file:** every event at debug and above, from all targets, written to
 //!   `runs/seed-<seed>.jsonl`. This is where to debug a run. Query it with `jq`, e.g.
@@ -29,14 +29,23 @@
 pub const SIM_RUN: &str = "sim::run";
 
 /// The fault plan, logged once at construction, one event per scheduled fault.
-/// Fields: `t_ms`, `node`, `fault` ("down" or "up").
+/// Fields: `t_ms`, `node`, `fault` ("node down", "node up", "network down" or "network up").
 pub const SIM_PLAN: &str = "sim::plan";
 
-/// A message being delivered to a node. Fields: `from`, `to`, `msg` (the message plus
-/// any piggybacked gossip).
-pub const SIM_DELIVER: &str = "sim::deliver";
+/// A message's outcome, logged exactly once per message at the moment it is decided:
+/// - at send time, in a `send` span for the sender, if it never leaves the sender;
+/// - otherwise at delivery time, in a `deliver` span for the receiver.
+///
+/// Fields: `from`, `to`, `msg` (the message plus any piggybacked gossip), `status`
+/// ("delivered" or "dropped"), and for drops a `reason`: "sender <state>" or "sim ended" at
+/// send time, "target <state>" or "no route" at delivery time.
+///
+/// Traces from before this target existed log `sim::deliver` instead: one event per arrival,
+/// then a second one with `status = "not delivered"` if it was dropped.
+pub const SIM_MESSAGE: &str = "sim::message";
 
-/// A fault being applied during the run. Fields: `t_ms`, `node`, `fault` ("down" or "up").
+/// A fault being applied during the run. Fields: `t_ms`, `node`, `fault` (same values as
+/// `sim::plan`).
 pub const SIM_FAULT: &str = "sim::fault";
 
 /// A node's state right after it handles a tick or a message, logged inside that event's
