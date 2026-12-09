@@ -7,7 +7,7 @@ use rand::rngs::StdRng;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
-use tracing::{debug, error, info, info_span, warn};
+use tracing::{debug, error, info, info_span};
 
 const SEED_PEER: Peer = Peer {
     address: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8080),
@@ -19,6 +19,7 @@ pub struct Sim {
     rng: StdRng,
     queue: BTreeMap<Instant, Vec<Event>>,
     sim_nodes: BTreeMap<crate::node::Peer, SimNode>,
+    buffered_messages: BTreeMap<crate::node::Peer, Vec<Event>>,
     sim_end: Instant,
     sim_config: SimConfig,
     swim_config: SWIMConfig,
@@ -64,7 +65,7 @@ impl SimNodeState {
 }
 
 impl SimNode {
-    fn is_deliverable(&self) -> bool {
+    fn can_send(&self) -> bool {
         match self.state {
             SimNodeState::Up => true,
             SimNodeState::Offline => false,
@@ -72,12 +73,6 @@ impl SimNode {
             SimNodeState::Crashed => false,
             SimNodeState::Paused => false,
         }
-    }
-
-    /// This is the same as is_deliverable() right now but in theory they are different
-    /// and I think this naming makes things more clear
-    fn can_send(&self) -> bool {
-        self.is_deliverable()
     }
 
     // See comments on Event for explanation of fault pairs that produce these states
@@ -107,8 +102,8 @@ enum Event {
     // Fault pairs
     NodeCrash(Peer),
     NodeBoot(Peer),
-    // NodePause(Peer),
-    // NodeResume(Peer),
+    NodePause(Peer),
+    NodeResume(Peer),
     NetworkDown(Peer),
     NetworkUp(Peer),
     // NetworkPartition(Peer),
@@ -117,7 +112,15 @@ enum Event {
 
 enum FaultKind {
     Crash,
+    Pause,
     NetworkDown,
+}
+
+#[derive(PartialEq)]
+enum DeliverableStatus {
+    Delivered,
+    Dropped(String),
+    Buffered,
 }
 
 /// Something that went wrong in a run: when, where, and what.
@@ -203,7 +206,7 @@ impl Sim {
         // Pick a fault type and an eligible node.
         // Draw another random duration and set the fault start/end times for the node, clamping the end time to the start of the quiet phase.
         // Mark that node as busy for that duration and then restart the loop.
-        let fault_kinds = vec![FaultKind::Crash, FaultKind::NetworkDown];
+        let fault_kinds = vec![FaultKind::Crash, FaultKind::Pause, FaultKind::NetworkDown];
         let peers: Vec<Peer> = sim_nodes.keys().copied().collect();
         let mut peer_fault_end: BTreeMap<Peer, Instant> = BTreeMap::new();
         let mut t = now;
@@ -225,13 +228,13 @@ impl Sim {
             }
             let peer = peers[rng.random_range(0..peers.len())];
 
-            // TODO random fault type
             // TODO Randomly let some nodes remain down.
             let Some(fault_kind) = fault_kinds.iter().choose(&mut rng) else {
                 panic!("no fault kinds found");
             };
             let (start_event, end_event) = match fault_kind {
                 FaultKind::Crash => (Event::NodeCrash(peer), Event::NodeBoot(peer)),
+                FaultKind::Pause => (Event::NodePause(peer), Event::NodeResume(peer)),
                 FaultKind::NetworkDown => (Event::NetworkDown(peer), Event::NetworkUp(peer)),
             };
 
@@ -253,6 +256,12 @@ impl Sim {
                     Event::NodeBoot(peer) => {
                         debug!(target: targets::SIM_PLAN, t_ms, node = %peer, fault = "node up")
                     }
+                    Event::NodePause(peer) => {
+                        debug!(target: targets::SIM_PLAN, t_ms, node = %peer, fault = "node pause")
+                    }
+                    Event::NodeResume(peer) => {
+                        debug!(target: targets::SIM_PLAN, t_ms, node = %peer, fault = "node resume")
+                    }
                     Event::NetworkDown(peer) => {
                         debug!(target: targets::SIM_PLAN, t_ms, node = %peer, fault = "network down")
                     }
@@ -270,6 +279,7 @@ impl Sim {
             rng,
             queue,
             sim_nodes,
+            buffered_messages: BTreeMap::new(),
             sim_end,
             sim_config,
             swim_config,
@@ -310,17 +320,32 @@ impl Sim {
                     Event::Delivery(data) => {
                         let _span = info_span!("deliver", t_ms, node = %data.to).entered();
 
-                        // The message's fate is decided here, so log it once with the outcome.
-                        let delivered = self.can_deliver(&data.incoming.from, &data.to);
-                        match &delivered {
-                            Ok(()) => debug!(
-                                target: targets::SIM_MESSAGE,
-                                from = %data.incoming.from,
-                                to = %data.to,
-                                msg = %data.incoming.envelope,
-                                status = "delivered",
-                            ),
-                            Err(reason) => debug!(
+                        let delivery_status = self.can_deliver(&data.incoming.from, &data.to);
+                        match &delivery_status {
+                            DeliverableStatus::Delivered => {
+                                debug!(
+                                    target: targets::SIM_MESSAGE,
+                                    from = %data.incoming.from,
+                                    to = %data.to,
+                                    msg = %data.incoming.envelope,
+                                    status = "delivered",
+                                );
+                                let Some(target_sim_node) = self.sim_nodes.get_mut(&data.to) else {
+                                    panic!("no target_sim_node found for Delivery")
+                                };
+                                let mut to_send = Vec::new();
+                                if delivery_status == DeliverableStatus::Delivered {
+                                    let responses =
+                                        target_sim_node.node.handle_message(data.incoming, now);
+                                    log_node_state(&target_sim_node.node);
+                                    for resp in responses {
+                                        to_send
+                                            .push((target_sim_node.node.advertised_address, resp))
+                                    }
+                                }
+                                self.queue_send(to_send, now);
+                            }
+                            DeliverableStatus::Dropped(reason) => debug!(
                                 target: targets::SIM_MESSAGE,
                                 from = %data.incoming.from,
                                 to = %data.to,
@@ -328,20 +353,20 @@ impl Sim {
                                 status = "dropped",
                                 reason = %reason,
                             ),
-                        }
-
-                        let Some(target_sim_node) = self.sim_nodes.get_mut(&data.to) else {
-                            panic!("no target_sim_node found for Delivery")
-                        };
-                        let mut to_send = Vec::new();
-                        if delivered.is_ok() {
-                            let responses = target_sim_node.node.handle_message(data.incoming, now);
-                            log_node_state(&target_sim_node.node);
-                            for resp in responses {
-                                to_send.push((target_sim_node.node.advertised_address, resp))
+                            DeliverableStatus::Buffered => {
+                                debug!(
+                                    target: targets::SIM_MESSAGE,
+                                    from = %data.incoming.from,
+                                    to = %data.to,
+                                    msg = %data.incoming.envelope,
+                                    status = "buffered",
+                                );
+                                self.buffered_messages
+                                    .entry(data.to)
+                                    .or_default()
+                                    .push(Event::Delivery(data));
                             }
                         }
-                        self.queue_send(to_send, now);
                     }
                     Event::Tick(now) => {
                         // Queue the next tick. TODO add jitter, pauses, etc
@@ -391,6 +416,26 @@ impl Sim {
                         sim_node.node =
                             Self::make_node(i, self.sim_config.rng_seed, now, self.swim_config);
                         info!(target: targets::SIM_FAULT, t_ms, node = %peer, fault = "node up");
+                    }
+                    Event::NodePause(peer) => {
+                        let Some(sim_node) = self.sim_nodes.get_mut(&peer) else {
+                            panic!("no sim_node found for {:#?}", event);
+                        };
+                        sim_node.state = SimNodeState::Paused;
+                        info!(target: targets::SIM_FAULT, t_ms, node = %peer, fault = "node pause");
+                    }
+                    Event::NodeResume(peer) => {
+                        let Some(sim_node) = self.sim_nodes.get_mut(&peer) else {
+                            panic!("no sim_node found for {:#?}", event);
+                        };
+                        sim_node.state = SimNodeState::Up;
+                        info!(target: targets::SIM_FAULT, t_ms, node = %peer, fault = "node resume");
+
+                        // Check for buffered messages and deliver them in this same instant
+                        if let Some(buffered_messages) = self.buffered_messages.remove(&peer) {
+                            // If another node awakens in this same instant we need to not clobber their message
+                            self.queue.entry(now).or_default().extend(buffered_messages);
+                        }
                     }
                     Event::NetworkDown(peer) => {
                         let Some(sim_node) = self.sim_nodes.get_mut(&peer) else {
@@ -488,35 +533,34 @@ impl Sim {
         }
     }
 
-    // Called at time of delivery to determine if the message should actually be delivered.
-    // There is a delay between when `from` queued the send and when we make this check.
-    // We know `from` was alive when it queued the message, but we don't know if it was able to reach this node on the network.
-    // This checks for a network route between the nodes, and that `to` is alive.
-    // We could have a case where the route did not exist at the time of send but does exist at the time of delivery.
-    // This case is too complicated to model and does not really provide much benefit since the sending node is not aware of the network in the first place.
-    /// Returns why the message can't be delivered, if it can't.
-    fn can_deliver(&self, from: &Peer, to: &Peer) -> Result<(), String> {
-        let Some(sender_sim_node) = self.sim_nodes.get(from) else {
-            panic!("no sender_sim_node found for Delivery")
-        };
+    /// Called at time of delivery to determine if the message should actually be delivered.
+    /// There is a delay between when `from` queued the send and when we make this check.
+    /// We know `from` was alive when it queued the message, but we don't know if it was
+    /// actually able to reach this node on the network at that time.
+    /// This checks for a network route between the nodes at the time of delivery, and that `to` is alive.
+    /// This is not a perfect model of real world possibilities but it is useful because it allows us to test
+    /// what happens when two or more nodes can talk to each other but not anyone else.
+    fn can_deliver(&self, from: &Peer, to: &Peer) -> DeliverableStatus {
         let Some(target_sim_node) = self.sim_nodes.get(to) else {
             panic!("no target_sim_node found for Delivery")
         };
 
-        // TODO if a node is paused the message should be held and delivered later, simulating the OS buffering the network packets.
-        // Eventually there could be a cap on the buffer as well. Maybe too complicated.
-
-        if !target_sim_node.is_deliverable() {
-            return Err(format!("target {}", target_sim_node.state.name()));
-        }
-
-        // Routes exist between two partitioned nodes.
-        if target_sim_node.state == SimNodeState::Partitioned {
-            if sender_sim_node.state != SimNodeState::Partitioned {
-                return Err("no route".to_string());
+        match target_sim_node.state {
+            SimNodeState::Up => DeliverableStatus::Delivered,
+            SimNodeState::Offline => DeliverableStatus::Dropped("node offline".to_string()),
+            SimNodeState::Partitioned => {
+                // Routes exist between two partitioned nodes.
+                let Some(sender_sim_node) = self.sim_nodes.get(from) else {
+                    panic!("no sender_sim_node found for Delivery")
+                };
+                if sender_sim_node.state != SimNodeState::Partitioned {
+                    return DeliverableStatus::Dropped("no route".to_string());
+                }
+                DeliverableStatus::Delivered
             }
+            SimNodeState::Crashed => DeliverableStatus::Dropped("node crashed".to_string()),
+            SimNodeState::Paused => DeliverableStatus::Buffered,
         }
-        Ok(())
     }
 
     /// Rules that must hold after every event. Returns any that are broken.
