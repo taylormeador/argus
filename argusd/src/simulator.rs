@@ -159,6 +159,7 @@ impl SimReport {
 struct DeliveryData {
     to: crate::node::Peer,
     incoming: crate::node::Incoming,
+    buffered_at: Option<u64>, // sim ms when it arrived at a paused node and was buffered, if it was
 }
 
 #[derive(Debug)]
@@ -329,21 +330,20 @@ impl Sim {
                                     to = %data.to,
                                     msg = %data.incoming.envelope,
                                     status = "delivered",
+                                    buffered_since = data.buffered_at,
                                 );
                                 let Some(target_sim_node) = self.sim_nodes.get_mut(&data.to) else {
                                     panic!("no target_sim_node found for Delivery")
                                 };
+                                let responses =
+                                    target_sim_node.node.handle_message(data.incoming, now);
+                                log_node_state(&target_sim_node.node);
+
                                 let mut to_send = Vec::new();
-                                if delivery_status == DeliverableStatus::Delivered {
-                                    let responses =
-                                        target_sim_node.node.handle_message(data.incoming, now);
-                                    log_node_state(&target_sim_node.node);
-                                    for resp in responses {
-                                        to_send
-                                            .push((target_sim_node.node.advertised_address, resp))
-                                    }
+                                for resp in responses {
+                                    to_send.push((target_sim_node.node.advertised_address, resp))
                                 }
-                                self.queue_send(to_send, now);
+                                self.queue_sends(to_send, now);
                             }
                             DeliverableStatus::Dropped(reason) => debug!(
                                 target: targets::SIM_MESSAGE,
@@ -361,6 +361,8 @@ impl Sim {
                                     msg = %data.incoming.envelope,
                                     status = "buffered",
                                 );
+                                let mut data = data;
+                                data.buffered_at = Some(t_ms);
                                 self.buffered_messages
                                     .entry(data.to)
                                     .or_default()
@@ -392,7 +394,7 @@ impl Sim {
                                 }
                             }
                         }
-                        self.queue_send(to_send, now);
+                        self.queue_sends(to_send, now);
                     }
                     Event::NodeCrash(peer) => {
                         let Some(sim_node) = self.sim_nodes.get_mut(&peer) else {
@@ -482,7 +484,7 @@ impl Sim {
     }
 
     /// Simulates the driver handing the message to the network. It may or may not ever be delivered.
-    fn queue_send(&mut self, responses: Vec<(Peer, Outgoing)>, now: Instant) {
+    fn queue_sends(&mut self, responses: Vec<(Peer, Outgoing)>, now: Instant) {
         let t_ms = self.sim_ms(now) as u64;
         for (peer, outgoing) in responses {
             let Some(sender) = self.sim_nodes.get(&peer) else {
@@ -525,6 +527,7 @@ impl Sim {
             let delivery_data = DeliveryData {
                 to: outgoing.to,
                 incoming,
+                buffered_at: None,
             };
             self.queue
                 .entry(delivery_time)
